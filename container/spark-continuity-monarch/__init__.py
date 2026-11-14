@@ -22,6 +22,8 @@ from . import te_cache
 from . import vae_cache
 from . import output_formats
 from . import mux_threads
+from . import memory_guard
+from . import cluster_errors
 
 te_cache.install()  # every workflow's text encodes, Continuity or not
 vae_cache.install()  # every workflow's VAE encodes, Continuity or not
@@ -41,7 +43,9 @@ try:
     async def _status(request):
         return web.json_response({**continuity_monarch.status(),
                                   "te_cache": te_cache.status(),
-                                  "vae_cache": vae_cache.status()})
+                                  "vae_cache": vae_cache.status(),
+                                  "memory_guard": memory_guard.status(),
+                                  "cluster_heal": cluster_errors.status()})
 except Exception:
     logging.getLogger("spark.continuity_monarch").exception(
         "Continuity cluster backend: no status route")
@@ -54,6 +58,7 @@ def _settle():
     monarch_preview.quiet_notices()
     vae_cache.install()  # back on top if dgx-monarch's encode split wrapped it since
     mux_threads.install()  # Continuity may have loaded after this pack
+    memory_guard.install()  # dgx-monarch may have loaded after this pack
     installed = continuity_monarch.install()
     if installed:
         monarch_preview.wrap_sampler()

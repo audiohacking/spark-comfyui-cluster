@@ -1,0 +1,317 @@
+diff --git a/src/dgx_monarch/actor/attention_dispatch.py b/src/dgx_monarch/actor/attention_dispatch.py
+index 169ba6e..ac21dbf 100644
+--- a/src/dgx_monarch/actor/attention_dispatch.py
++++ b/src/dgx_monarch/actor/attention_dispatch.py
+@@ -173,6 +173,7 @@ class _AttentionDispatch:
+         from ..adapters.attention_capability import effective_kernel, substitution_note
+         from ..adapters.base import UnsupportedModelError
+         from ..adapters.sol_attention import is_sol_kernel, make_sol_usp_attention
++        from ..adapters.ck_int8_attention import is_ck_kernel, make_ck_usp_attention
+ 
+         # A kernel too narrow for the bound family's head dimension is swapped
+         # for one that carries it, here rather than at the call, so that every
+@@ -188,6 +189,15 @@ class _AttentionDispatch:
+                     ring=int(topo.get("ring", 1)),
+                     scope=self._persistent_sol_scope(),
+                 )
++            elif is_ck_kernel(kernel):
++                topo = cast(dict, topology_copy or {})
++                implementation = make_ck_usp_attention(
++                    kernel,
++                    sync_ulysses,
++                    ulysses=int(topo.get("ulysses", 1)),
++                    ring=int(topo.get("ring", 1)),
++                    head_dim=self._head_dim,
++                )
+             else:
+                 implementation = make_usp_attention(effective, sync_ulysses)
+         except UnsupportedModelError:
+diff --git a/src/dgx_monarch/adapters/attention_capability.py b/src/dgx_monarch/adapters/attention_capability.py
+index cb85311..4c314b4 100644
+--- a/src/dgx_monarch/adapters/attention_capability.py
++++ b/src/dgx_monarch/adapters/attention_capability.py
+@@ -173,6 +173,11 @@ def assert_kernel_capability(kernel: str, family: str, head_dim: int | None,
+     if is_sol_kernel(kernel):
+         # The sol kernels own this question already, geometry and family both.
+         return
++    from .ck_int8_attention import is_ck_kernel
++
++    if is_ck_kernel(kernel):
++        # make_ck_usp_attention probes the kernel at this head dimension itself.
++        return
+     assert_static_capability(kernel, family, head_dim)
+     if head_dim is None:
+         return
+diff --git a/src/dgx_monarch/adapters/ck_int8_attention.py b/src/dgx_monarch/adapters/ck_int8_attention.py
+new file mode 100644
+index 0000000..63b9ac6
+--- /dev/null
++++ b/src/dgx_monarch/adapters/ck_int8_attention.py
+@@ -0,0 +1,199 @@
++"""Run ComfyUI core's comfy-kitchen INT8 attention as the sharded attention.
++
++A driver render under core's Model Attention Backend node ("comfy kitchen
++attention") attends with ``comfy_kitchen.int8_attention``. ``CK_INT8`` gives the
++workers that same kernel for the attention they shard: under Ulysses every rank
++holds the whole token axis for its share of the heads after the head scatter,
++which is ordinary dense attention, the call the kernel makes on one card.
++
++Built like the sol kernel: xFuser long-context attention on an opaque sentinel,
++with ``ring_attn_fn`` replaced, so both the plain path and the pad-exclusion
++path reach it with ``(B, T, H, D)`` after the head scatter. The kernel returns
++no log-sum-exp, so ring degrees above one are refused. A failure to build is a
++typed refusal naming CK_INT8, never a silent keep of another kernel: the
++capability context records the kernel it asked for. Construction runs one
++forward on zeros and one on random values at the family's head dimension and
++refuses unless both come back finite.
++
++The stock attention the pack leaves in place (cross-attention against the
++replicated text, the refiners) keeps the worker's own backend, as for every
++other sharded kernel (adapters/stock_attention.py).
++"""
++from __future__ import annotations
++
++from typing import Final
++
++import torch
++
++from ..log import get_logger
++from ..refusal import RefusalClass, refusal
++from .base import UnsupportedModelError, _make_usp_attention_callable
++
++log = get_logger(__name__)
++
++CK_INT8_KERNEL: Final = "CK_INT8"
++_PROBE_SHAPE: Final = (1, 128, 2)  # batch, tokens, heads; head dim is the family's
++
++
++def is_ck_kernel(name: object) -> bool:
++    return name == CK_INT8_KERNEL
++
++
++def _refuse(text: str) -> UnsupportedModelError:
++    return UnsupportedModelError(refusal(
++        RefusalClass.PHYSICS,
++        f"the {CK_INT8_KERNEL} attention kernel (comfy-kitchen INT8) {text} "
++        "Pick a SAGE_* kernel or TORCH_FLASH instead."))
++
++
++def ck_int8_available() -> bool:
++    try:
++        import comfy_kitchen
++    except Exception:
++        return False
++    try:
++        return bool(torch.cuda.is_available() and comfy_kitchen.int8_attention_is_available(
++            torch.device("cuda", torch.cuda.current_device())))
++    except Exception:
++        return False
++
++
++def _kernel():
++    try:
++        import comfy_kitchen
++    except Exception as exc:
++        raise _refuse(f"cannot load here: comfy_kitchen does not import ({type(exc).__name__}).") from exc
++    if not ck_int8_available():
++        raise _refuse("is not available on this GPU or in this comfy-kitchen build.")
++    return comfy_kitchen.int8_attention
++
++
++def _attend(int8_attention, q, k, v, softmax_scale):
++    """(B, T, H, D) in and out; the kernel takes (B, H, T, D)."""
++    qh, kh, vh = (t.transpose(1, 2) for t in (q, k, v))
++    out = int8_attention(qh, kh, vh, scale=softmax_scale)
++    return out.transpose(1, 2).contiguous()
++
++
++def _probe(int8_attention, head_dim: int, dtype: torch.dtype) -> None:
++    batch, tokens, heads = _PROBE_SHAPE
++    shape = (batch, tokens, heads, head_dim)
++    device = torch.device("cuda", torch.cuda.current_device())
++    generator = torch.Generator(device=device).manual_seed(0)
++    cases = {
++        "zeros": [torch.zeros(shape, dtype=dtype, device=device) for _ in range(3)],
++        "random": [torch.randn(shape, dtype=dtype, device=device, generator=generator)
++                   for _ in range(3)],
++    }
++    for name, (q, k, v) in cases.items():
++        try:
++            out = _attend(int8_attention, q, k, v, None)
++        except torch.cuda.OutOfMemoryError:
++            raise
++        except Exception as exc:
++            raise _refuse(f"declined a probe ({name}, shape {tuple(shape)}, {dtype}): "
++                          f"{type(exc).__name__}: {exc}") from exc
++        if out.shape != q.shape or not bool(torch.isfinite(out).all()):
++            raise _refuse(f"returned a non-finite or misshaped result on a probe "
++                          f"({name}, shape {tuple(shape)}, {dtype}).")
++
++
++def make_ck_usp_attention(kernel: str, sync_ulysses: bool, *, ulysses: int, ring: int,
++                          head_dim: int | None = None, dtype: torch.dtype = torch.bfloat16):
++    """Build the USP attention callable that runs comfy-kitchen's INT8 kernel."""
++    if not is_ck_kernel(kernel):
++        raise ValueError(f"{kernel!r} is not {CK_INT8_KERNEL}")
++    if ring != 1:
++        raise _refuse(f"returns no log-sum-exp, so it cannot merge ring partials, and this "
++                      f"render's ring degree is {ring}. Run it on a uly* topology.")
++    if ulysses * ring < 2:
++        raise _refuse("is a sequence-parallel kernel, and this render has a sequence-parallel "
++                      "degree of 1, where the model keeps ComfyUI's own attention.")
++    int8_attention = _kernel()
++    _probe(int8_attention, int(head_dim or 128), dtype)
++
++    from xfuser.core.long_ctx_attention import xFuserLongContextAttention
++    from yunchang.kernels import AttnType, select_flash_attn_impl
++
++    class _Sentinel:
++        __slots__ = ()
++
++    sentinel = _Sentinel()
++
++    class _Processor:
++        """Inner-attention fallback yunchang resolves instead of the sentinel."""
++
++        __slots__ = ()
++
++        def __call__(self, q, k, v, *, dropout_p=0.0, softmax_scale=None, causal=False,
++                     window_size=(-1, -1), softcap=0.0, alibi_slopes=None,
++                     return_softmax=False, **kwargs):
++            _check_surface(dropout_p, causal, window_size, alibi_slopes, bool(return_softmax),
++                           softcap, kwargs)
++            return _attend(int8_attention, q, k, v, softmax_scale), None
++
++    processor = _Processor()
++    if isinstance(sentinel, AttnType) or select_flash_attn_impl(
++            sentinel, stage="fwd-only", attn_processor=processor) is not processor:
++        raise _refuse("cannot be bound: yunchang does not honor the processor fallback.")
++    usp_attn = xFuserLongContextAttention(
++        use_sync=sync_ulysses, attn_type=sentinel, attn_processor=processor)
++    if getattr(usp_attn, "attn_type", None) is not sentinel:
++        raise _refuse("cannot be bound: xFuser did not retain the attention binding.")
++
++    @torch.compiler.disable
++    def ck_ring_attn_fn(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
++                        window_size=(-1, -1), alibi_slopes=None, deterministic=False,
++                        return_attn_probs=False, group=None, attn_type=None,
++                        attn_processor=None, attn_layer=None, joint_tensor_key=None,
++                        joint_tensor_value=None, joint_strategy="none", q_descale=None,
++                        k_descale=None, v_descale=None):
++        extra = {}
++        if attn_layer is not None:
++            extra["attn_layer"] = attn_layer
++        if joint_tensor_key is not None or joint_tensor_value is not None or joint_strategy != "none":
++            extra["joint_tensor"] = joint_strategy
++        if any(t is not None for t in (q_descale, k_descale, v_descale)):
++            extra["descale"] = True
++        _check_surface(dropout_p, causal, window_size, alibi_slopes, return_attn_probs, 0.0, extra)
++        if group is not None:
++            import torch.distributed as dist
++
++            if int(dist.get_world_size(group)) != 1:
++                raise _refuse("was reached with a ring degree above 1.")
++        return _attend(int8_attention, q, k, v, softmax_scale)
++
++    usp_attn.ring_attn_fn = ck_ring_attn_fn
++    if usp_attn.ring_attn_fn is not ck_ring_attn_fn:
++        raise _refuse("cannot be bound: xFuser did not retain the attention path.")
++    implementation = _make_usp_attention_callable(usp_attn)
++
++    @torch.compiler.disable
++    def guarded_implementation(*args, **kwargs):
++        # A lost binding must never run another kernel under this name.
++        if getattr(usp_attn, "ring_attn_fn", None) is not ck_ring_attn_fn:
++            raise RuntimeError(f"the {CK_INT8_KERNEL} kernel binding changed after construction")
++        return implementation(*args, **kwargs)
++
++    log.info("%s attention kernel: comfy-kitchen int8_attention, ulysses=%s, probed at head dim %s",
++             CK_INT8_KERNEL, ulysses, int(head_dim or 128))
++    return guarded_implementation
++
++
++def _check_surface(dropout_p, causal, window_size, alibi_slopes, return_probs, softcap, extra):
++    problems = []
++    if dropout_p:
++        problems.append(f"dropout {dropout_p}")
++    if causal:
++        problems.append("causal masking")
++    if tuple(window_size) != (-1, -1):
++        problems.append(f"window {tuple(window_size)}")
++    if alibi_slopes is not None:
++        problems.append("ALiBi slopes")
++    if return_probs:
++        problems.append("returned attention probabilities")
++    if softcap:
++        problems.append(f"softcap {softcap}")
++    problems.extend(sorted(extra))
++    if problems:
++        raise _refuse(f"does not take {', '.join(problems)}, which this call asks for.")
+diff --git a/src/dgx_monarch/nodes/common.py b/src/dgx_monarch/nodes/common.py
+index d65ccec..9fb1811 100644
+--- a/src/dgx_monarch/nodes/common.py
++++ b/src/dgx_monarch/nodes/common.py
+@@ -300,7 +300,9 @@ def resolve_sample_attention(declared: object, sage: bool) -> str:
+     """
+     from ..adapters.sol_attention import is_sol_kernel
+ 
+-    if is_sol_kernel(declared):
++    from ..adapters.ck_int8_attention import is_ck_kernel
++
++    if is_sol_kernel(declared) or is_ck_kernel(declared):
+         return str(declared)
+     return "SAGE_AUTO" if sage else str(declared)
+ 
+diff --git a/src/dgx_monarch/nodes/init.py b/src/dgx_monarch/nodes/init.py
+index 9ea696e..3aae67b 100644
+--- a/src/dgx_monarch/nodes/init.py
++++ b/src/dgx_monarch/nodes/init.py
+@@ -12,7 +12,7 @@ from ..topology import PRESETS, topology_from_preset
+ from .common import MeshSpec
+ 
+ # Widget vocabulary, read-only after import.
+-_ATTENTION_KERNELS = ["TORCH_FLASH", "TORCH_CUDNN", "TORCH_EFFICIENT", "FA", "FA3", "SAGE_AUTO", "SAGE_FP8", "SAGE_FP16", "SOL_ATTN_TAU0.6", "SOL_ATTN_TAU0.7", "SOL_ATTN_TAU1.0"]
++_ATTENTION_KERNELS = ["TORCH_FLASH", "TORCH_CUDNN", "TORCH_EFFICIENT", "FA", "FA3", "SAGE_AUTO", "SAGE_FP8", "SAGE_FP16", "CK_INT8", "SOL_ATTN_TAU0.6", "SOL_ATTN_TAU0.7", "SOL_ATTN_TAU1.0"]
+ # Derive selectable families from the adapter registry. Read-only after import.
+ _FAMILY_CHOICES = [family_select.AUTO, *SELECTABLE_FAMILIES]
+ 
+diff --git a/src/dgx_monarch/nodes/render_preflight.py b/src/dgx_monarch/nodes/render_preflight.py
+index 39a1aa3..c5c4e82 100644
+--- a/src/dgx_monarch/nodes/render_preflight.py
++++ b/src/dgx_monarch/nodes/render_preflight.py
+@@ -413,8 +413,21 @@ def preflight_sol_sequence_parallel(topo: Any, resolved_attention: object) -> No
+     instead of telling the operator what to change.
+     """
+     from ..adapters.base import UnsupportedModelError
++    from ..adapters.ck_int8_attention import CK_INT8_KERNEL, is_ck_kernel
+     from ..adapters.sol_attention import is_sol_kernel
+ 
++    if is_ck_kernel(resolved_attention):
++        ulysses = int(getattr(topo, "ulysses", 1))
++        ring = int(getattr(topo, "ring", 1))
++        if ulysses >= 2 and ring == 1:
++            return
++        raise UnsupportedModelError(refusal(
++            RefusalClass.PHYSICS,
++            f"the {CK_INT8_KERNEL} attention kernel (comfy-kitchen INT8) runs only as "
++            f"Ulysses sequence-parallel attention, and this render resolves to "
++            f"ulysses {ulysses}, ring {ring}. Run it on a uly* topology, or pick a "
++            "SAGE_* kernel or TORCH_FLASH instead.",
++        ))
+     if not is_sol_kernel(resolved_attention):
+         return
+     sp_degree = int(getattr(topo, "ulysses", 1)) * int(getattr(topo, "ring", 1))
+@@ -451,7 +464,13 @@ def preflight_sol_attention(model: Any, topo: Any, resolved_attention: str,
+         is_sol_kernel,
+     )
+     from ..adapters.sol_attention_guards import SOL_INSTALL_SPEC
++    from ..adapters.ck_int8_attention import is_ck_kernel
+ 
++    if is_ck_kernel(resolved_attention):
++        # The workers probe the kernel when they build it; the topology is
++        # the driver's own fact and refuses here, before any dispatch.
++        preflight_sol_sequence_parallel(topo, resolved_attention)
++        return
+     if not is_sol_kernel(resolved_attention):
+         return
+     preflight_sol_sequence_parallel(topo, resolved_attention)

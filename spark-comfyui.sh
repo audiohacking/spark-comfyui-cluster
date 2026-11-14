@@ -2217,6 +2217,17 @@ every attach will refuse. Create it with: $0 cluster init"
   local probe="${listen:-127.0.0.1}"
   [[ "$probe" == 0.0.0.0 ]] && probe=127.0.0.1
   [[ "$probe" == *:* ]] && probe="[$probe]"
+  # The overlay's cluster repair restarts every worker over ssh, the way
+  # 'cluster push' does: this command on this Spark, the remote one elsewhere.
+  local worker_env=(env "CONTAINER_IMAGE=$CONTAINER_IMAGE" "CONTAINER_NAME=$CONTAINER_NAME")
+  CRUN_ARGS+=(
+    -e "SPARK_WORKER_NAME=$WORKER_NAME"
+    -e "SPARK_WORKER_RESTART_LOCAL=$(printf '%q ' "${worker_env[@]}" "$SELF" cluster worker --restart)"
+    -e "SPARK_WORKER_RESTART_REMOTE=$(printf '%q ' "${worker_env[@]}" \
+        "${SPARK_REMOTE_SCRIPT:-$SELF}" cluster worker --restart)"
+  )
+  [[ -z "${SPARK_CLUSTER_HEAL:-}" ]] \
+    || CRUN_ARGS+=(-e "SPARK_CLUSTER_HEAL=$SPARK_CLUSTER_HEAL")
   CRUN_ARGS+=(
     -e "SPARK_LISTEN=${listen:-0.0.0.0}"
     -e "SPARK_PORT=$PORT"

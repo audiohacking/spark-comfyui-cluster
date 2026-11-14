@@ -39,6 +39,7 @@ log = logging.getLogger("spark.te_cache")
 
 _lock = threading.Lock()
 _store = OrderedDict()      # key -> (conditioning, bytes)
+_used = {}                  # key -> the job (memory_guard.GENERATION) that last used it
 _bytes = 0
 _patch_digests = {}         # patches_uuid -> digest of that patch set
 STATS = {"hits": 0, "misses": 0, "skipped": 0, "saved_s": 0.0}
@@ -205,9 +206,11 @@ def _put(key, value):
         if old is not None:
             _bytes -= old[1]
         _store[key] = (value, size)
+        _used[key] = _generation()
         _bytes += size
         while _bytes > budget and _store:
-            _, (_, gone) = _store.popitem(last=False)
+            gone_key, (_, gone) = _store.popitem(last=False)
+            _used.pop(gone_key, None)
             _bytes -= gone
 
 
@@ -216,13 +219,33 @@ def _get(key):
         found = _store.get(key)
         if found is not None:
             _store.move_to_end(key)
+            _used[key] = _generation()
     return None if found is None else found[0]
+
+
+def _generation():
+    from . import memory_guard
+
+    return memory_guard.GENERATION
+
+
+def drop_older_than(generation):
+    """Drop the entries no job since `generation` used. Returns the bytes freed."""
+    global _bytes
+    freed = 0
+    with _lock:
+        for key in [k for k in _store if _used.get(k, 0) < generation]:
+            freed += _store.pop(key)[1]
+            _used.pop(key, None)
+        _bytes -= freed
+    return freed
 
 
 def clear():
     global _bytes
     with _lock:
         _store.clear()
+        _used.clear()
         _patch_digests.clear()
         _bytes = 0
 

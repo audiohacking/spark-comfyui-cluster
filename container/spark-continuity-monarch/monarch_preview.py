@@ -360,12 +360,18 @@ def wrap_sampler():
     cls = nodes.NODE_CLASS_MAPPINGS.get("DGXMonarchKSampler")
     if cls is None or getattr(cls, "_spark_preview_wrapped", False):
         return cls is not None
-    orig = getattr(cls, cls.FUNCTION)
+    raw = getattr(cls, cls.FUNCTION)
+
+    def orig(self, model, *args, **kwargs):
+        return kitchen_fallback(model, lambda chosen: raw(self, chosen, *args, **kwargs))
 
     def sample(self, model, *args, **kwargs):
+        from . import cluster_errors, memory_guard
+
         settings = getattr(model, "_spark_preview", None)
         if settings is None:
-            return orig(self, model, *args, **kwargs)
+            return cluster_errors.clarify(lambda: memory_guard.guard_cluster_sample(
+                lambda: orig(self, model, *args, **kwargs)))
         _release_other_model(model)
         _make_room(model)
         if settings.get("prefetch"):
@@ -396,9 +402,9 @@ def wrap_sampler():
                 log.exception("Continuity: the cluster preview could not start; rendering without it")
                 return orig(self, model, *args, **kwargs)
 
-        return attempt()
+        return cluster_errors.clarify(lambda: memory_guard.guard_cluster_sample(attempt))
 
-    sample.__wrapped__ = orig
+    sample.__wrapped__ = raw
     setattr(cls, cls.FUNCTION, sample)
     cls._spark_preview_wrapped = True
     return True
@@ -433,3 +439,63 @@ def quiet_notices():
     notice.__wrapped__ = orig
     first_render.notice = notice
     return True
+
+
+# ---- the kitchen kernel's fallback ----------------------------------------
+#
+# Continuity's 'kitchen' attention samples on the cluster as dgx-monarch's
+# CK_INT8 kernel (the image's monarch-ck-int8-attention.patch). When the workers
+# cannot run it, they refuse by that name before sampling; the render then
+# samples on the cluster with SAGE_AUTO instead, and so does every later kitchen
+# render of this ComfyUI, without paying the refusal again.
+
+KITCHEN_FAILED = None  # why CK_INT8 failed in this process, once it has
+
+
+def _mentioning(exc, text):
+    """The first exception in the chain whose message names `text`, or None."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if text in str(exc):
+            return exc
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
+def _with_attention(model, attention):
+    """The same ModelSpec with its mesh asking for another kernel."""
+    import dataclasses
+
+    mesh = dataclasses.replace(model.mesh, attention=attention)
+    out = dataclasses.replace(model, mesh=mesh)
+    fields = {f.name for f in dataclasses.fields(model)}
+    for name, value in vars(model).items():
+        if name not in fields:
+            object.__setattr__(out, name, value)
+    return out
+
+
+def kitchen_fallback(model, call):
+    """Run `call(model)`; a CK_INT8 refusal reruns it under the fallback kernel."""
+    global KITCHEN_FAILED
+    from .continuity_monarch import KITCHEN_ATTENTION, KITCHEN_FALLBACK
+
+    if getattr(getattr(model, "mesh", None), "attention", None) != KITCHEN_ATTENTION:
+        return call(model)
+    if KITCHEN_FAILED is not None:
+        log.warning("Continuity: kitchen attention samples on the cluster with %s: "
+                    "%s failed earlier in this ComfyUI (%s)",
+                    KITCHEN_FALLBACK, KITCHEN_ATTENTION, KITCHEN_FAILED)
+        return call(_with_attention(model, KITCHEN_FALLBACK))
+    try:
+        return call(model)
+    except Exception as exc:
+        named = _mentioning(exc, KITCHEN_ATTENTION)
+        if named is None:
+            raise
+        KITCHEN_FAILED = " ".join(str(named).split())[:300]
+        log.warning("Continuity: the cluster cannot run kitchen attention (%s): %s. "
+                    "Sampling this render on the cluster with %s instead.",
+                    KITCHEN_ATTENTION, KITCHEN_FAILED, KITCHEN_FALLBACK)
+    return call(_with_attention(model, KITCHEN_FALLBACK))

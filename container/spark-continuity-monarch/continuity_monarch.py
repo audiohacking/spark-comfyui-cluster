@@ -134,7 +134,7 @@ def _require(node_id):
 def accel_blocker(acceleration):
     """Why the accelerator row keeps the main pass local, or None. They are
     patches on a local MODEL; the attention backend is the exception, which
-    dgx-monarch picks on its initializer ('sage' maps onto that)."""
+    dgx-monarch picks on its initializer ('sage' and 'kitchen' map onto that)."""
     if acceleration is None:
         return None
     for on, what in (
@@ -142,13 +142,14 @@ def accel_blocker(acceleration):
             (acceleration.spectrum, "Spectrum"),
             (acceleration.chunk_ffn, "the chunked feed-forward"),
             (acceleration.fp16_accumulation, "fp16 accumulation"),
-            (acceleration.attention == "kitchen", "the kitchen attention kernel"),
             (getattr(acceleration, "vdn", "off") != "off", "VDN-H3"),
             (acceleration.attention == "sla", "SLA sparse attention")):
         if on:
             return f"{what} patches a local model"
     if acceleration.attention == "sage" and attention_option("sage") is None:
         return "this dgx-monarch offers no sage attention"
+    if acceleration.attention == "kitchen" and attention_option("kitchen") is None:
+        return "this dgx-monarch offers no kitchen (CK_INT8) attention"
     return None
 
 
@@ -183,8 +184,9 @@ DEFAULT_ATTENTION = "SAGE_AUTO"
 def attention_option(attention):
     """dgx-monarch's kernel for our setting, read off the installed class.
     'default' takes SPARK_MONARCH_ATTENTION, else DEFAULT_ATTENTION; 'sage'
-    takes dgx-monarch's sage kernel. None leaves the Init node's own pick
-    (exact TORCH_FLASH), as when this dgx-monarch has no such kernel."""
+    takes dgx-monarch's sage kernel, 'kitchen' the image's CK_INT8 (core's
+    comfy-kitchen INT8 kernel). None leaves the Init node's own pick (exact
+    TORCH_FLASH), as when this dgx-monarch has no such kernel."""
     declared = (_require(INIT_NODE).INPUT_TYPES().get("optional") or {}).get("attention")
     options = [str(option) for option in (declared[0] if declared else [])]
     asked = os.environ.get("SPARK_MONARCH_ATTENTION", "").strip()
@@ -195,9 +197,18 @@ def attention_option(attention):
             log.warning("SPARK_MONARCH_ATTENTION=%s is not one of dgx-monarch's kernels "
                         "(%s); ignored", asked, ", ".join(options))
         return None
+    if attention == "kitchen":
+        return KITCHEN_ATTENTION if KITCHEN_ATTENTION in options else None
     if attention != "sage":
         return None
     return next((option for option in options if "SAGE" in option.upper()), None)
+
+
+# dgx-monarch's name for the kitchen kernel (monarch-ck-int8-attention.patch),
+# and what a render falls back to when the workers cannot run it
+# (monarch_preview.wrap_sampler).
+KITCHEN_ATTENTION = "CK_INT8"
+KITCHEN_FALLBACK = "SAGE_AUTO"
 
 
 def slab_option():
