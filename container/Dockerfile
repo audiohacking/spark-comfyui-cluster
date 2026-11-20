@@ -580,6 +580,8 @@ COPY --chown=comfy:0 container/spark-continuity-monarch/__init__.py \
      /opt/monarch-nodes/spark-continuity-monarch/
 COPY --chown=comfy:0 container/spark-continuity-monarch/example_workflows/ \
      /opt/monarch-nodes/spark-continuity-monarch/example_workflows/
+COPY --chown=comfy:0 container/spark-continuity-monarch/web/ \
+     /opt/monarch-nodes/spark-continuity-monarch/web/
 # The cluster.toml 'python' path. dgx-monarch runs its per-host probes with
 # that ONE path on every host, and the driver host runs them locally, i.e.
 # inside this container. On the other hosts the same path is a shim that

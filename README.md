@@ -867,7 +867,7 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 | `SPARK_VAE_CACHE_MB` | `1024` | Memory the VAE-encode cache may use; the least recently used results go first. |
 | `DGXM_H3_BLOCK_FUSE` | on | `off` keeps MiniMax H3's norm, modulation and residual as separate stock kernels. The fused path is checked bit for bit against stock in each Worker process, and falls back to stock on any difference. Set it on every Spark. |
 | `SPARK_ENCODE_REUSE` | `1` | Continuity's face pass finds the main pass's cached reference latents instead of encoding them again. `0` lets it encode on its own. |
-| `SPARK_VIDEO_REF_SIZE` | `match` | The size a Continuity reference video encodes at when none was picked for it: `match` takes the generation's own size (fewer rows, faster), `max` Continuity's 768-short-edge reference canvas. A clip whose size was picked in the editor keeps it. |
+| `SPARK_VIDEO_REF_SIZE` | `match` | The size a Continuity reference video starts at when you attach it in the editor: `match` takes the generation's own size (fewer rows, much faster sampling), `max` Continuity's 768-short-edge reference canvas. Switch a clip to `max` on its size chip; a workflow saved with a size keeps it. |
 | `SPARK_MONARCH_ATTENTION` | `SAGE_AUTO` | The attention kernel Continuity's cluster renders use when the node's attention is 'default': SageAttention, as the driver's own passes use. `TORCH_FLASH` keeps exact attention (slower); any other dgx-monarch kernel name works too. |
 | `SPARK_MONARCH_NOTICES` | essentials | dgx-monarch's pop-up notices in ComfyUI: only warnings and errors by default. `all` shows every notice; all of them stay in the DGX Monarch panel either way. |
 

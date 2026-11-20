@@ -34,6 +34,8 @@ NODE_CLASS_MAPPINGS = {monarch_preview.NODE_ID: monarch_preview.SparkMonarchPrev
                        face_route.NODE_ID: face_route.SparkMonarchFaceRoute}
 NODE_DISPLAY_NAME_MAPPINGS = {monarch_preview.NODE_ID: "Cluster preview (spark)",
                               face_route.NODE_ID: "Cluster face pass route (spark)"}
+# New references start at the default size in the editor (web/ref_size.js).
+WEB_DIRECTORY = "./web"
 
 try:
     import server
