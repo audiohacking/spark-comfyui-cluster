@@ -1,0 +1,753 @@
+diff --git a/__init__.py b/__init__.py
+index 45cdca4..f5931df 100644
+--- a/__init__.py
++++ b/__init__.py
+@@ -32,6 +32,14 @@ fp8_compute.install_driver()
+ # after the driver loads Monarch, once its policy and OTLP endpoint are applied.
+ install_fault_hook()
+ 
++# spark-comfyui-cluster patch: ComfyUI's Run Frame Interpolation Model node
++# splits its runs of frame pairs over the Workers once a cluster render has
++# armed the mesh (src/dgx_monarch/frame_interp_route.py). Until then, and with
++# DGXM_FRAME_INTERP=off, both wrapped nodes run stock. It never raises.
++from dgx_monarch import frame_interp_route  # noqa: E402
++
++frame_interp_route.install()
++
+ WEB_DIRECTORY = "./web/js"
+ 
+ __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
+diff --git a/src/dgx_monarch/actor/frame_interp.py b/src/dgx_monarch/actor/frame_interp.py
+new file mode 100644
+index 0000000..7a8a207
+--- /dev/null
++++ b/src/dgx_monarch/actor/frame_interp.py
+@@ -0,0 +1,284 @@
++"""Worker side of the frame interpolation split (spark-comfyui-cluster patch).
++
++``frame_interp`` runs one run of pairs the driver planned
++(frame_interp_route.py): ComfyUI's own ``FrameInterpolate.execute`` on the
++run's frames. It runs on the GPU thread under the actor's lock, so it never
++overlaps a render, and it never raises: a unit this rank cannot run exactly
++comes back as a decline with its reason, and the driver runs it instead.
++
++What the actor may hold: one interpolation model, the last one a unit asked
++for, built by ComfyUI's own loader code from this host's copy of the
++driver's file (same name, same artifact signature) in the driver's dtype. It
++is placed on the GPU directly, outside ComfyUI's model manager, so it can
++never evict the resident DiT; for the same reason the stock function runs
++with its ``load_models_gpu`` call skipped (the model is already placed), and
++with nothing else changed. The loader's file read and each unit's working
++set are priced against MemAvailable with the host floor first.
++``vae_decode.drop_resident`` releases it with the decode VAE, so
++``clear_vram``, ``unload`` and a releasing teardown drop it too.
++"""
++from __future__ import annotations
++
++import os
++import time
++import types
++from dataclasses import dataclass
++from typing import Any
++
++from monarch.actor import concurrent_endpoint
++
++from ..log import get_logger
++from ..transfer_utils import failure_summary
++from ..vae_decode_env import Decline, adopted, qualified
++
++log = get_logger(__name__)
++
++SCHEMA = 1
++FOLDER = "frame_interpolation"
++COMPARED = ("comfy", "torch", "cuda", "kitchen")
++_GIB = float(1 << 30)
++
++
++@dataclass
++class ResidentInterp:
++    key: tuple
++    model: Any
++    device: Any
++    dtype: Any
++    label: str
++    bytes: int
++    load_s: float
++
++
++class FrameInterpMixin:
++    """Actor endpoint surface for the frame interpolation split."""
++
++    _gpu_lock: Any
++    _on_gpu: Any
++
++    @concurrent_endpoint
++    async def frame_interp(self, request: dict) -> dict:
++        """Run one planned run of pairs, or decline it; never raises (frame_interp_route.py)."""
++        async with self._gpu_lock:
++            return await self._on_gpu(run, self, request)
++
++
++class _Patcher:
++    """What the stock node reads off its INTERP_MODEL input, for a model placed here."""
++
++    def __init__(self, held: ResidentInterp) -> None:
++        self.model = held.model
++        self.load_device = held.device
++        self._dtype = held.dtype
++
++    def model_dtype(self) -> Any:
++        return self._dtype
++
++
++class _PlacedManagement:
++    """ComfyUI's model_management for the stock node, less its load_models_gpu call."""
++
++    def __init__(self, module: Any) -> None:
++        self._module = module
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._module, name)
++
++    @staticmethod
++    def load_models_gpu(*_args: Any, **_kwargs: Any) -> None:
++        return None
++
++
++def _stock() -> tuple[Any, Any]:
++    """ComfyUI's loader and run node classes, from the registry or the module file."""
++    from ..frame_interp_route import stock_classes
++
++    classes = stock_classes()
++    if classes is not None:
++        return classes
++    import importlib
++
++    module = importlib.import_module("comfy_extras.nodes_frame_interpolation")
++    return module.FrameInterpolationModelLoader, module.FrameInterpolate
++
++
++def _isolated_execute(run_cls: Any) -> Any:
++    """The stock execute function with ``model_management`` bound to _PlacedManagement."""
++    import comfy.model_management as mm
++
++    from ..frame_interp_route import stock_execute
++
++    func = stock_execute(run_cls)
++    if not isinstance(func.__globals__.get("model_management"), types.ModuleType):
++        raise Decline("ComfyUI's frame interpolation node no longer reads model_management as a module")
++    scope = dict(func.__globals__)
++    scope["model_management"] = _PlacedManagement(mm)
++    return types.FunctionType(func.__code__, scope, func.__name__, func.__defaults__, func.__closure__)
++
++
++def _dtype(text: object) -> Any:
++    import torch
++
++    value = getattr(torch, str(text).rsplit(".", 1)[-1], None)
++    if not isinstance(value, torch.dtype) or not value.is_floating_point:
++        raise Decline(f"{text!r} names no floating dtype")
++    return value
++
++
++def _require_room(worker: Any, need: int, what: str) -> None:
++    from .vae_decode import _require_room as require
++
++    require(worker, need, what)
++
++
++def _validated(request: object) -> dict[str, Any]:
++    import torch
++
++    if not isinstance(request, dict) or request.get("schema") != SCHEMA:
++        raise Decline("the request is not a schema-1 frame interpolation unit; update the driver and the Workers together")
++    images, model, env = request.get("images"), request.get("model"), request.get("env")
++    if not isinstance(images, torch.Tensor) or images.device.type != "cpu" or images.ndim != 4 or images.shape[0] < 2:
++        raise Decline("the unit's frames must arrive as a CPU tensor of at least two frames")
++    if not isinstance(model, dict) or not isinstance(env, dict):
++        raise Decline("the request names no model or environment")
++    name = model.get("name")
++    if model.get("folder") != FOLDER or not isinstance(name, str) or not name or os.path.isabs(name) \
++            or ".." in name.replace(os.sep, "/").split("/"):
++        raise Decline("the request's model name is not a plain name under frame_interpolation")
++    multiplier = request.get("multiplier")
++    if not isinstance(multiplier, int) or not 2 <= multiplier <= 16:
++        raise Decline("the request's multiplier is outside the stock node's 2..16")
++    return {"unit": int(request.get("unit", -1)), "images": images, "multiplier": multiplier,
++            "name": name, "signature": str(model.get("signature", "")), "class": str(model.get("class", "")),
++            "dtype": _dtype(model.get("dtype")), "out_dtype": _dtype(request.get("out_dtype")), "env": env}
++
++
++def _environment_problems(env: dict[str, Any]) -> list[str]:
++    from ..frame_interp_route import _environment
++
++    here = _environment()
++    return [f"{name} {here.get(name)!r} differs from the driver's {env.get(name)!r}"
++            for name in COMPARED if here.get(name) != env.get(name)]
++
++
++def _load(worker: Any, spec: dict[str, Any]) -> ResidentInterp:
++    """Build this host's copy of the driver's model the way the stock loader does, and place it."""
++    import comfy.model_management as mm
++    import comfy.utils
++
++    from ..capacity_fit import STOCK_LOAD_TRANSIENT_FACTOR
++    from ..gate_artifacts import artifact_signature
++    from .comfy_bridge import resolve_model_path
++
++    try:
++        path = resolve_model_path(FOLDER, spec["name"])
++    except FileNotFoundError as exc:
++        raise Decline(str(exc)) from exc
++    if artifact_signature(path) != spec["signature"]:
++        raise Decline(f"this host's {FOLDER}/{spec['name']} is not the driver's file (artifact signature differs)")
++    _require_room(worker, int(os.path.getsize(path) * STOCK_LOAD_TRANSIENT_FACTOR), "load the interpolation model")
++    started = time.perf_counter()
++    loader, _run = _stock()
++    state = comfy.utils.load_torch_file(path, safe_load=True)
++    model = loader._detect_and_load(state)
++    del state
++    built = qualified(type(model))
++    if built != spec["class"]:
++        raise Decline(f"this host built {built} where the driver has {spec['class']}")
++    model.eval().to(spec["dtype"])
++    device = mm.get_torch_device()
++    size = sum(t.numel() * t.element_size() for t in model.state_dict().values())
++    _require_room(worker, size, "place the interpolation model")
++    model.to(device)
++    return ResidentInterp(key=(spec["name"], spec["signature"], str(spec["dtype"])), model=model, device=device,
++                          dtype=spec["dtype"], label=f"{FOLDER}/{spec['name']}", bytes=size,
++                          load_s=time.perf_counter() - started)
++
++
++def _resident(worker: Any, spec: dict[str, Any]) -> tuple[ResidentInterp, bool]:
++    key = (spec["name"], spec["signature"], str(spec["dtype"]))
++    held: ResidentInterp | None = getattr(worker, "_interp_resident", None)
++    if held is not None and held.key == key:
++        return held, False
++    drop_resident(worker)
++    worker._interp_resident = _load(worker, spec)
++    log.info("frame interpolation: loaded %s (%s, %.2f GiB) in %.1f s for the split",
++             worker._interp_resident.label, worker._interp_resident.dtype,
++             worker._interp_resident.bytes / _GIB, worker._interp_resident.load_s)
++    return worker._interp_resident, True
++
++
++def _interpolate(worker: Any, held: ResidentInterp, spec: dict[str, Any]) -> Any:
++    import comfy.model_management as mm
++    import torch
++
++    if mm.intermediate_device().type != "cpu":
++        raise Decline("this rank keeps intermediates on the GPU, unlike the driver")
++    if mm.intermediate_dtype() != spec["out_dtype"]:
++        raise Decline(f"this rank's intermediate dtype {mm.intermediate_dtype()} is not the driver's {spec['out_dtype']}")
++    images = spec["images"]
++    # The stock node's own activation price, plus the unit's output on the host.
++    _require_room(worker, int(held.model.memory_used_forward(images.shape, held.dtype))
++                  + int(images[0].numel()) * (images.shape[0] - 1) * spec["multiplier"] * 4, "run the unit")
++    _loader, run_cls = _stock()
++    execute = _isolated_execute(run_cls)
++    device_context = getattr(mm, "cuda_device_context", None)
++    with torch.inference_mode(), adopted(held.model, {"flags": spec["env"].get("flags") or {}}):
++        if device_context is not None:
++            with device_context(held.device):
++                out = execute(run_cls, _Patcher(held), images, spec["multiplier"])
++        else:
++            out = execute(run_cls, _Patcher(held), images, spec["multiplier"])
++    return out.result[0].contiguous()
++
++
++def run(worker: Any, request: object) -> dict:
++    """The endpoint body: run one unit or say why not. Never raises."""
++    import socket
++
++    started = time.perf_counter()
++    reply: dict[str, Any] = {"schema": SCHEMA, "host": socket.gethostname(), "rank": getattr(worker, "rank", None),
++                             "unit": request.get("unit") if isinstance(request, dict) else None}
++    try:
++        if getattr(worker, "_setup_key", None) is None:
++            raise Decline("this rank has not completed setup")
++        if (getattr(worker, "_active_worker_args", None) or {}).get("comfy_managed"):
++            raise Decline("comfy_managed residency is on in this actor")
++        spec = _validated(request)
++        problems = _environment_problems(spec["env"])
++        if problems:
++            raise Decline("; ".join(problems))
++        held, loaded = _resident(worker, spec)
++        reply.update(ok=True, output=_interpolate(worker, held, spec), loaded=loaded,
++                     load_s=round(held.load_s, 3) if loaded else None)
++    except Decline as decline:
++        reply.update(ok=False, reason=str(decline))
++    except Exception as exc:
++        _empty_cache()
++        reply.update(ok=False, reason=f"the interpolation failed: {failure_summary(exc)}")
++    reply["seconds"] = round(time.perf_counter() - started, 3)
++    return reply
++
++
++def _empty_cache() -> None:
++    import gc
++
++    gc.collect()
++    try:
++        import comfy.model_management as mm
++
++        mm.soft_empty_cache()
++    except Exception:
++        pass
++
++
++def drop_resident(worker: Any) -> bool:
++    """Release the interpolation model, if any (vae_decode.drop_resident calls this)."""
++    held: ResidentInterp | None = getattr(worker, "_interp_resident", None)
++    worker._interp_resident = None
++    if held is None:
++        return False
++    log.info("frame interpolation: released %s (%.2f GiB)", held.label, held.bytes / _GIB)
++    del held
++    _empty_cache()
++    return True
+diff --git a/src/dgx_monarch/actor/vae_decode.py b/src/dgx_monarch/actor/vae_decode.py
+index 1f9685a..865a863 100644
+--- a/src/dgx_monarch/actor/vae_decode.py
++++ b/src/dgx_monarch/actor/vae_decode.py
+@@ -280,7 +280,13 @@ def _empty_cache() -> None:
+ 
+ 
+ def drop_resident(worker: Any) -> bool:
+-    """Release the decode VAE, if any; ``clear_vram``, ``unload`` and a releasing teardown call this."""
++    """Release the decode VAE, if any; ``clear_vram``, ``unload`` and a releasing teardown call this.
++
++    The frame interpolation model (actor/frame_interp.py) is released here too.
++    """
++    from .frame_interp import drop_resident as drop_interp
++
++    drop_interp(worker)
+     held: ResidentVae | None = getattr(worker, "_vae_resident", None)
+     worker._vae_resident = None
+     if held is None:
+diff --git a/src/dgx_monarch/actor/worker.py b/src/dgx_monarch/actor/worker.py
+index c86eeac..fd6dd11 100644
+--- a/src/dgx_monarch/actor/worker.py
++++ b/src/dgx_monarch/actor/worker.py
+@@ -13,7 +13,8 @@ Endpoint surface; Monarch preserves every typed exception for the driver.
+   ack_latent_handoff: retire one generation-bound RDMA descriptor owner
+   status / renew_client_lease: snapshot and lease heartbeat, both lock-free
+   provenance_baseline: setup-bound GPU-queue/source/event watermark
+-  clear_vram: soft/hard cache clearing; vae_decode (actor/vae_decode.py): one Worker-assisted VAE decode unit
++  clear_vram: soft/hard cache clearing; vae_decode (actor/vae_decode.py): one Worker-assisted VAE decode unit;
++  frame_interp (actor/frame_interp.py): one run of frame interpolation pairs
+ """
+ from __future__ import annotations
+ 
+@@ -56,6 +57,7 @@ from .sampling import (
+     run_custom,
+     run_ksampler,
+ )
++from .frame_interp import FrameInterpMixin  # spark-comfyui-cluster patch
+ from .vae_decode import VaeDecodeMixin, drop_resident
+ from .worker_compile import compile_dit_allowed
+ from .worker_env import _AttentionDispatch, _maybe_compile_dit
+@@ -64,7 +66,7 @@ from .worker_status import _latent_signature
+ log = get_logger(__name__)
+ 
+ 
+-class GPUWorker(RDMAHandoffMixin, FsdpGateCycleMixin, CancellableSampleMixin, VaeDecodeMixin, Actor):
++class GPUWorker(RDMAHandoffMixin, FsdpGateCycleMixin, CancellableSampleMixin, VaeDecodeMixin, FrameInterpMixin, Actor):
+     def __init__(self) -> None:
+         self.store = ModelStore()
+         self.rank: int | None = None
+diff --git a/src/dgx_monarch/frame_interp_route.py b/src/dgx_monarch/frame_interp_route.py
+new file mode 100644
+index 0000000..608b300
+--- /dev/null
++++ b/src/dgx_monarch/frame_interp_route.py
+@@ -0,0 +1,371 @@
++"""Split ComfyUI's stock frame interpolation over the Workers (spark-comfyui-cluster patch).
++
++ComfyUI's Run Frame Interpolation Model node (``FrameInterpolate``, in
++comfy_extras/nodes_frame_interpolation.py) treats every pair of neighbouring
++frames on its own: a pair's new frames depend only on its two frames, the
++model and the multiplier. So a clip splits into runs of pairs. A run of
++pairs ``[a, b)`` is the stock node on frames ``a..b``, and its output is
++exactly frames ``a*m .. b*m`` of the whole clip's output; neighbouring runs
++share one input frame, which both write with the same value.
++
++The exactness rule: every unit is the stock ``FrameInterpolate.execute`` on
++its run's own frames. The driver runs its units with the stock node itself;
++a Worker runs the same stock function on its own copy of the same model file
++(same name, same artifact signature) in the driver's dtype, under the
++driver's torch backend flags (actor/frame_interp.py). A reply is used only
++as a CPU tensor of the exact shape and dtype the stock call returns for that
++run. Fail-open: a unit no Worker answers for, or answers wrongly, runs here
++with the stock node, so a failure costs time and never a wrong frame.
++
++Units, claims, the reply budget and fail-open are the VAE decode route's own
++(vae_decode_schedule.UnitBoard, vae_decode_remote). The split is armed with
++it: it uses the mesh ``[worker_args] worker_vae_decode = "auto"`` arms, and
++``DGXM_FRAME_INTERP=off`` keeps every interpolation on the driver. Disarmed,
++off, or for anything the split does not take, both wrappers call the stock
++node unchanged.
++"""
++from __future__ import annotations
++
++import contextvars
++import functools
++import math
++import os
++import threading
++import time
++from collections.abc import Callable
++from contextlib import ExitStack
++from typing import Any
++
++from .log import get_logger
++
++log = get_logger("dgx_monarch.frame_interp")
++
++LOADER_NODE = "FrameInterpolationModelLoader"
++RUN_NODE = "FrameInterpolate"
++FOLDER = "frame_interpolation"
++ENDPOINT = "frame_interp"
++SCHEMA = 1
++_KEY = "_dgxm_frame_interp"
++_ORIGINAL = "_dgxm_original"
++SOURCE_ATTR = "_dgxm_frame_interp_source"
++# One unit's reply: about the size of a MiniMax H3 decode canvas, so a reply
++# crosses the wire like the decode route's do, and the board holds about
++# eight of them ahead of the loop.
++UNIT_TARGET_BYTES = 256 << 20
++UNITS_PER_RANK = 2  # at least: a rank that falls behind leaves units to the others
++SESSION_CLAIM_S = 5.0
++_JOIN_S = 5.0
++_INSTALL_LOCK = threading.Lock()
++
++
++def enabled() -> bool:
++    return os.environ.get("DGXM_FRAME_INTERP", "auto").strip().lower() not in ("0", "off", "false", "no")
++
++
++def stock_classes() -> tuple[Any, Any] | None:
++    """The loader and run node classes ComfyUI registered, or None before the extras load."""
++    try:
++        import nodes
++
++        mappings = getattr(nodes, "NODE_CLASS_MAPPINGS", {}) or {}
++        loader, run = mappings.get(LOADER_NODE), mappings.get(RUN_NODE)
++    except Exception:
++        return None
++    if loader is None or run is None:
++        return None
++    return loader, run
++
++
++def stock_execute(cls: Any) -> Callable[..., Any]:
++    """The plain function behind ``cls.execute``, with this module's wrapper peeled off."""
++    func = cls.__dict__["execute"].__func__ if "execute" in cls.__dict__ else cls.execute.__func__
++    return getattr(func, _ORIGINAL, func)
++
++
++def install() -> bool:
++    """Wrap the two stock nodes once; never raises. True when both are wrapped."""
++    try:
++        classes = stock_classes()
++        if classes is None:
++            return False
++        loader, run = classes
++        with _INSTALL_LOCK:
++            _wrap(loader, _loader_wrapper)
++            _wrap(run, _run_wrapper)
++        return True
++    except Exception as exc:
++        log.warning("frame interpolation split could not install, so it stays on the driver: %r", exc)
++        return False
++
++
++def _wrap(cls: Any, make: Callable[[Callable[..., Any]], Callable[..., Any]]) -> None:
++    current = cls.__dict__.get("execute")
++    if not isinstance(current, classmethod):
++        raise TypeError(f"{cls.__name__}.execute is not a classmethod")
++    func = current.__func__
++    if getattr(func, _KEY, False):
++        return
++    wrapper = make(func)
++    setattr(wrapper, _KEY, True)
++    setattr(wrapper, _ORIGINAL, func)
++    cls.execute = classmethod(wrapper)
++
++
++def _loader_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
++    """Record which file the model came from, so a Worker can load the same bytes."""
++
++    @functools.wraps(original)
++    def execute(cls: Any, model_name: Any, *args: Any, **kwargs: Any) -> Any:
++        out = original(cls, model_name, *args, **kwargs)
++        try:
++            import folder_paths
++
++            path = folder_paths.get_full_path(FOLDER, model_name)
++            result = getattr(out, "result", None) or ()
++            if path and result:
++                setattr(result[0], SOURCE_ATTR, {"name": str(model_name), "path": os.path.realpath(path)})
++        except Exception:
++            pass  # no record: that model's interpolations stay on the driver
++        return out
++
++    return execute
++
++
++def _run_wrapper(original: Callable[..., Any]) -> Callable[..., Any]:
++    @functools.wraps(original)
++    def execute(cls: Any, interp_model: Any, images: Any, multiplier: Any, *args: Any, **kwargs: Any) -> Any:
++        if args or kwargs or not enabled():
++            return original(cls, interp_model, images, multiplier, *args, **kwargs)
++        try:
++            split = _open(cls, original, interp_model, images, multiplier)
++        except Exception as exc:
++            log.warning("frame interpolation stays on this Spark: the split could not plan (%r)", exc)
++            split = None
++        if split is None:
++            return original(cls, interp_model, images, multiplier)
++        return split.run()
++
++    return execute
++
++
++def _plan(pairs: int, multiplier: int, height: int, width: int, itemsize: int, participants: int
++          ) -> list[tuple[int, int]]:
++    """Runs of pairs ``[a, b)``: about UNIT_TARGET_BYTES of output each, at least
++    UNITS_PER_RANK per participant, in clip order."""
++    per_pair = max(1, multiplier * 3 * height * width * itemsize)
++    by_bytes = max(1, UNIT_TARGET_BYTES // per_pair)
++    by_count = max(1, math.ceil(pairs / max(1, UNITS_PER_RANK * participants)))
++    size = max(1, min(by_bytes, by_count))
++    return [(a, min(pairs, a + size)) for a in range(0, pairs, size)]
++
++
++def _stay(why: str) -> None:
++    log.info("frame interpolation stays on this Spark: %s", why)
++
++
++def _open(cls: Any, original: Callable[..., Any], interp_model: Any, images: Any, multiplier: Any) -> _Split | None:
++    """A split for this call, or None after logging why it stays here."""
++    from . import vae_decode_route
++
++    if vae_decode_route._ARMED is None:
++        return None  # no cluster armed: the plain one-host node, silently
++    import torch
++
++    if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[-1] != 3:
++        return None
++    frames = int(images.shape[0])
++    m = int(multiplier) if isinstance(multiplier, int) else 0
++    if frames < 3 or m < 2:
++        return None  # the stock node returns the input, or there is one pair: nothing to split
++    if images.device.type != "cpu":
++        _stay("the frames are not on the CPU, where the split sends them from")
++        return None
++    source = getattr(interp_model, SOURCE_ATTR, None)
++    if not isinstance(source, dict):
++        _stay("the model did not come from this Spark's Load Frame Interpolation Model node since "
++              "the cluster was armed, so no Worker can name the same file")
++        return None
++    from .gate_artifacts import artifact_signature
++
++    signature = artifact_signature(source["path"])
++    if signature in ("unreadable", "unstable"):
++        _stay(f"the model file's identity is {signature} on this host")
++        return None
++    handle = vae_decode_route.armed_handle()
++    if handle is None:
++        _stay("no live DGX Monarch mesh: a cluster render attaches one")
++        return None
++    if getattr(handle, "setup_key", None) is None:
++        _stay("the mesh has not finished setup; the first cluster render sets it up")
++        return None
++    from .vae_decode_remote import remote_ranks
++
++    ranks = remote_ranks(handle)
++    if not ranks:
++        _stay("no Worker rank sits on a GPU other than this driver's")
++        return None
++    import comfy.model_management as mm
++
++    out_dtype = mm.intermediate_dtype()
++    if mm.intermediate_device().type != "cpu":
++        _stay("ComfyUI keeps intermediates on the GPU here (--gpu-only), so a Worker's frames are not the same tensor")
++        return None
++    height, width = int(images.shape[1]), int(images.shape[2])
++    itemsize = torch.empty((), dtype=out_dtype).element_size()
++    units = _plan(frames - 1, m, height, width, itemsize, len(ranks) + 1)
++    if len(units) < 2:
++        _stay("the clip is one unit here, so there is nothing to split")
++        return None
++    out_bytes = ((frames - 1) * m + 1) * 3 * height * width * itemsize
++    room = _room_problem(out_bytes)
++    if room:
++        _stay(room)
++        return None
++    model = interp_model.model
++    from .vae_decode_env import backend_flags, qualified
++
++    env = _environment()
++    env["flags"] = backend_flags()
++    request = {"schema": SCHEMA, "multiplier": m, "out_dtype": str(out_dtype), "env": env,
++               "model": {"folder": FOLDER, "name": source["name"], "signature": signature,
++                         "dtype": str(interp_model.model_dtype()), "class": qualified(type(model))}}
++    return _Split(cls, original, interp_model, images, m, units, handle, ranks, request, out_dtype,
++                  (height, width), source["name"])
++
++
++def _environment() -> dict[str, Any]:
++    """What must match for a Worker's frames to be the driver's (vae_decode_env.COMPARED, less the VAE)."""
++    import torch
++
++    from .gate_ledger import comfy_commit
++    from .vae_decode_env import _dist_version
++
++    return {"comfy": comfy_commit(), "torch": str(torch.__version__), "cuda": str(torch.version.cuda),
++            "kitchen": _dist_version("comfy-kitchen", "comfy_kitchen")}
++
++
++def _room_problem(out_bytes: int) -> str | None:
++    """Why this host cannot hold the output plus the waiting replies, or None."""
++    from .capacity_floor import ABSOLUTE_HOST_FLOOR_BYTES
++    from .capacity_memory import read_meminfo
++    from .vae_decode_remote import REPLY_BUDGET_BYTES
++
++    available = (read_meminfo() or {}).get("MemAvailable")
++    if not isinstance(available, int):
++        return "MemAvailable cannot be read here, so the split's memory is not priced"
++    need = out_bytes + REPLY_BUDGET_BYTES + ABSOLUTE_HOST_FLOOR_BYTES
++    if need > available:
++        gib = float(1 << 30)
++        return (f"the output ({out_bytes / gib:.1f} GiB) and the Workers' waiting frames need "
++                f"{need / gib:.1f} GiB with the host floor, against {available / gib:.1f} GiB available")
++    return None
++
++
++def _interrupt() -> None:
++    import comfy.model_management as mm
++
++    mm.throw_exception_if_processing_interrupted()
++
++
++class _Split:
++    """One stock FrameInterpolate call, its runs of pairs shared with the Workers."""
++
++    def __init__(self, cls: Any, original: Callable[..., Any], interp_model: Any, images: Any, multiplier: int,
++                 units: list[tuple[int, int]], handle: Any, ranks: list[int], request: dict[str, Any],
++                 out_dtype: Any, size: tuple[int, int], label: str) -> None:
++        self.cls = cls
++        self.original = original
++        self.interp_model = interp_model
++        self.images = images
++        self.m = multiplier
++        self.units = units
++        self.handle = handle
++        self.ranks = ranks
++        self.request = request
++        self.out_dtype = out_dtype
++        self.size = size
++        self.label = label
++
++    def shape(self, unit: int) -> tuple[int, int, int, int]:
++        a, b = self.units[unit]
++        return ((b - a) * self.m + 1, self.size[0], self.size[1], 3)
++
++    def _local(self, unit: int) -> Any:
++        a, b = self.units[unit]
++        out = self.original(self.cls, self.interp_model, self.images[a:b + 1], self.m)
++        return out.result[0]
++
++    def run(self) -> Any:
++        import torch
++        from comfy_api.latest import io
++
++        started = time.perf_counter()
++        with ExitStack() as stack:
++            from .mesh_session import mutation_render_session
++            from .mesh_setup import current_setup_token
++
++            try:
++                stack.enter_context(mutation_render_session(self.handle, timeout_s=SESSION_CLAIM_S))
++                with self.handle.lock:
++                    token = current_setup_token(self.handle)
++            except Exception as exc:
++                stack.close()
++                _stay(f"the mesh is busy or not ready ({type(exc).__name__}: {exc})")
++                return self.original(self.cls, self.interp_model, self.images, self.m)
++            from . import mesh_setup
++            from . import vae_decode_remote as remote
++            from .vae_decode_schedule import UnitBoard, pump
++
++            size = torch.empty((), dtype=self.out_dtype).element_size()
++            board = UnitBoard(len(self.units), unit_bytes=[math.prod(self.shape(k)) * size
++                                                           for k in range(len(self.units))],
++                              budget_bytes=remote.REPLY_BUDGET_BYTES)
++            frames = self.images
++
++            def send(rank: int, unit: int) -> Any:
++                worker = remote._worker(self.handle, rank)
++                a, b = self.units[unit]
++                request = {**self.request, "unit": unit, "images": frames[a:b + 1].contiguous()}
++                return mesh_setup.dispatch_endpoint(
++                    self.handle, ENDPOINT, lambda: getattr(worker, ENDPOINT).call_one(request), setup_token=token)
++
++            accept = remote.acceptor(self.out_dtype, self.shape)
++            threads = []
++            for rank in self.ranks:
++                thread = threading.Thread(
++                    target=contextvars.copy_context().run,
++                    args=(pump, board, rank, send, remote.waiter(self.handle)),
++                    kwargs={"first_timeout_s": remote.FIRST_UNIT_TIMEOUT_S, "unit_timeout_s": remote.UNIT_TIMEOUT_S,
++                            "accept": accept, "unwrap": lambda reply: reply["output"]},
++                    name=f"dgxm-frame-interp-rank{rank}", daemon=True)
++                thread.start()
++                threads.append(thread)
++            pairs = self.units[-1][1]
++            result = torch.empty((pairs * self.m + 1, self.size[0], self.size[1], 3), dtype=self.out_dtype)
++            try:
++                for unit, (a, b) in enumerate(self.units):
++                    _interrupt()
++                    ok, frames_out = board.take(unit, max_wait_s=remote.FIRST_UNIT_TIMEOUT_S + 60.0,
++                                                check_interrupt=_interrupt)
++                    if not ok:
++                        frames_out = self._local(unit)
++                    result[a * self.m:b * self.m + 1] = frames_out
++                    del frames_out
++            finally:
++                board.close()
++                for thread in threads:
++                    thread.join(timeout=_JOIN_S)
++            self._report(board, time.perf_counter() - started)
++            return io.NodeOutput(result)
++
++    def _report(self, board: Any, seconds: float) -> None:
++        stats = board.stats
++        remote = ", ".join(f"{stats.remote.get(rank, 0)} on rank {rank}" for rank in self.ranks)
++        line = (f"frame interpolation split over {len(self.ranks) + 1} ranks ({self.label}, "
++                f"{self.units[-1][1]} pairs x{self.m}): {stats.units} units, {stats.local} here, {remote}, "
++                f"{seconds:.1f} s")
++        if stats.fallback or stats.failures:
++            causes = "; ".join(f"rank {f.rank}: {f.cause}" for f in stats.failures)
++            log.warning("%s; %d unit(s) ran here instead (%s)", line, stats.fallback, causes or "no cause recorded")
++        else:
++            log.info("%s", line)
+diff --git a/src/dgx_monarch/vae_decode_route.py b/src/dgx_monarch/vae_decode_route.py
+index ce2c30e..fef7a1d 100644
+--- a/src/dgx_monarch/vae_decode_route.py
++++ b/src/dgx_monarch/vae_decode_route.py
+@@ -130,6 +130,12 @@ def install() -> None:
+             from .vae_encode_route import encode_wrapper
+ 
+             comfy.sd.VAE.encode = encode_wrapper(current)
++    # spark-comfyui-cluster patch: the frame interpolation split rides on this
++    # arming (frame_interp_route.py); installed at pack import, again here in
++    # case ComfyUI registered its nodes later. Never raises.
++    from .frame_interp_route import install as install_frame_interp
++
++    install_frame_interp()
+ 
+ 
+ def _entry_wrapper(original: Callable[..., Any], entry: str) -> Callable[..., Any]:

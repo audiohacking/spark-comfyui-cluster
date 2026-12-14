@@ -24,6 +24,7 @@ from . import output_formats
 from . import mux_threads
 from . import memory_guard
 from . import cluster_errors
+from . import seam_audio
 
 te_cache.install()  # every workflow's text encodes, Continuity or not
 vae_cache.install()  # every workflow's VAE encodes, Continuity or not
@@ -47,7 +48,22 @@ try:
                                   "te_cache": te_cache.status(),
                                   "vae_cache": vae_cache.status(),
                                   "memory_guard": memory_guard.status(),
-                                  "cluster_heal": cluster_errors.status()})
+                                  "cluster_heal": cluster_errors.status(),
+                                  "seam_audio": seam_audio.status()})
+
+    # A blended seam's sound off the pass's latent or decoded (seam_audio.py).
+    @server.PromptServer.instance.routes.get("/spark/seam-audio")
+    async def _seam_audio_status(request):
+        return web.json_response(seam_audio.status())
+
+    @server.PromptServer.instance.routes.post("/spark/seam-audio")
+    async def _seam_audio_set(request):
+        try:
+            body = await request.json()
+            seam_audio.set_mode(str((body or {}).get("mode", "")))
+        except Exception as exc:  # noqa: BLE001 - a bad request, said so
+            return web.json_response({"error": str(exc), **seam_audio.status()}, status=400)
+        return web.json_response(seam_audio.status())
 except Exception:
     logging.getLogger("spark.continuity_monarch").exception(
         "Continuity cluster backend: no status route")
@@ -61,6 +77,7 @@ def _settle():
     vae_cache.install()  # back on top if dgx-monarch's encode split wrapped it since
     mux_threads.install()  # Continuity may have loaded after this pack
     memory_guard.install()  # dgx-monarch may have loaded after this pack
+    seam_audio.install()  # Continuity may have loaded after this pack
     installed = continuity_monarch.install()
     if installed:
         monarch_preview.wrap_sampler()

@@ -524,11 +524,17 @@ USER comfy
 # comfy-kitchen INT8 attention as the Workers' Ulysses attention, so a render
 # under Continuity's 'kitchen' attention samples on the cluster. Probed on each
 # rank when built; a failure refuses by name, never runs another kernel.
+# monarch-frame-interp-split.patch: ComfyUI's Run Frame Interpolation Model
+# node splits its runs of frame pairs over the Workers once a cluster render
+# has armed the mesh. Every unit is the stock node on its own frames (the
+# Workers load the same file), so the output is byte-identical; a unit no
+# Worker answers runs on the driver. DGXM_FRAME_INTERP=off keeps it there.
 COPY --chown=comfy:0 container/monarch-preview-x0.patch container/monarch-h3-mask.patch \
      container/monarch-cancel-agree.patch container/monarch-slab-register.patch \
      container/monarch-ulysses-any-world.patch container/monarch-vae-encode-split.patch \
      container/monarch-step-profile.patch container/monarch-h3-block-fuse.patch \
-     container/monarch-ck-int8-attention.patch /opt/spark/
+     container/monarch-ck-int8-attention.patch container/monarch-frame-interp-split.patch \
+     /opt/spark/
 RUN --mount=type=cache,target=/home/comfy/.cache/pip,uid=1000 \
     umask 002 \
  && git clone ${MONARCH_REPO} /opt/monarch-nodes/dgx-monarch \
@@ -551,6 +557,8 @@ RUN --mount=type=cache,target=/home/comfy/.cache/pip,uid=1000 \
       || { echo "monarch-h3-block-fuse.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
  && { git -C /opt/monarch-nodes/dgx-monarch apply /opt/spark/monarch-ck-int8-attention.patch \
       || { echo "monarch-ck-int8-attention.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
+ && { git -C /opt/monarch-nodes/dgx-monarch apply /opt/spark/monarch-frame-interp-split.patch \
+      || { echo "monarch-frame-interp-split.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
  && xfw="$(mktemp -d)" \
  && python /opt/monarch-nodes/dgx-monarch/tools/build_xfuser_compat_wheel.py --output-dir "$xfw" \
  && pip install -e "/opt/monarch-nodes/dgx-monarch[tui]" \
@@ -577,6 +585,7 @@ COPY --chown=comfy:0 container/spark-continuity-monarch/__init__.py \
      container/spark-continuity-monarch/mux_threads.py \
      container/spark-continuity-monarch/memory_guard.py \
      container/spark-continuity-monarch/cluster_errors.py \
+     container/spark-continuity-monarch/seam_audio.py \
      /opt/monarch-nodes/spark-continuity-monarch/
 COPY --chown=comfy:0 container/spark-continuity-monarch/example_workflows/ \
      /opt/monarch-nodes/spark-continuity-monarch/example_workflows/
