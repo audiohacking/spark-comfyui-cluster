@@ -25,6 +25,7 @@ from . import mux_threads
 from . import memory_guard
 from . import cluster_errors
 from . import seam_audio
+from . import x2_decode
 
 te_cache.install()  # every workflow's text encodes, Continuity or not
 vae_cache.install()  # every workflow's VAE encodes, Continuity or not
@@ -35,7 +36,8 @@ NODE_CLASS_MAPPINGS = {monarch_preview.NODE_ID: monarch_preview.SparkMonarchPrev
                        face_route.NODE_ID: face_route.SparkMonarchFaceRoute}
 NODE_DISPLAY_NAME_MAPPINGS = {monarch_preview.NODE_ID: "Cluster preview (spark)",
                               face_route.NODE_ID: "Cluster face pass route (spark)"}
-# New references start at the default size in the editor (web/ref_size.js).
+# New references start at the default size in the editor (web/ref_size.js);
+# the X2 decode row in the resolution popup (web/x2_decode.js).
 WEB_DIRECTORY = "./web"
 
 try:
@@ -49,7 +51,14 @@ try:
                                   "vae_cache": vae_cache.status(),
                                   "memory_guard": memory_guard.status(),
                                   "cluster_heal": cluster_errors.status(),
-                                  "seam_audio": seam_audio.status()})
+                                  "seam_audio": seam_audio.status(),
+                                  "x2_decode": x2_decode.status()})
+
+    # Whether X2 decode can be offered: the overlay in place and the file present.
+    @server.PromptServer.instance.routes.get("/spark/x2-decode")
+    async def _x2_decode_status(request):
+        x2_decode.install()  # Continuity may have loaded after this pack
+        return web.json_response(x2_decode.status())
 
     # A blended seam's sound off the pass's latent or decoded (seam_audio.py).
     @server.PromptServer.instance.routes.get("/spark/seam-audio")
@@ -78,6 +87,7 @@ def _settle():
     mux_threads.install()  # Continuity may have loaded after this pack
     memory_guard.install()  # dgx-monarch may have loaded after this pack
     seam_audio.install()  # Continuity may have loaded after this pack
+    x2_decode.install()  # Continuity may have loaded after this pack
     installed = continuity_monarch.install()
     if installed:
         monarch_preview.wrap_sampler()
@@ -95,7 +105,7 @@ try:
         except Exception:  # never fail a prompt over the overlay
             logging.getLogger("spark.continuity_monarch").exception(
                 "Continuity cluster backend: install failed")
-        return json_data
+        return x2_decode.on_prompt(json_data)
 
     server.PromptServer.instance.add_on_prompt_handler(_on_prompt)
 except Exception:

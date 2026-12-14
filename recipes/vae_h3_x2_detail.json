@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "name": "MiniMax H3 X2 Detail VAE",
+  "description": "The H3 video VAE with a decoder head that outputs every frame at twice the width and height. It is the weight behind Continuity's \"X2 decode\" option in the resolution popup.",
+  "notes": "One file, 5.2 GB (fp16), from speach1sdef178/MiniMax-H3-X2-Detail-VAE, into models/vae. Every Spark of a cluster needs it, because the cluster splits the decode: run 'spark-comfyui.sh cluster models sync MiniMax-H3-X2-Detail-v1' after installing. Keep the stock minimax_h3_video_vae_fp16 picked as Continuity's VAE. X2 decode loads this file on its own.",
+  "nodes": [],
+  "run_flags": [],
+  "run_note": "",
+  "models": [
+    {
+      "file": "MiniMax-H3-X2-Detail-v1.safetensors",
+      "dest": "vae",
+      "url": "https://huggingface.co/speach1sdef178/MiniMax-H3-X2-Detail-VAE/resolve/main/MiniMax-H3-X2-Detail-v1.safetensors",
+      "size": 5246877148,
+      "sha256": "2296840f4acedcaa976688e7d7b97f7bf570b136e400385d3f46224011897aac"
+    }
+  ]
+}

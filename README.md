@@ -814,6 +814,20 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 - **Opting out:** `SPARK_CONTINUITY_MONARCH=0` in `spark-comfyui.env` keeps Continuity renders on the driver's GPU.
 - **Status:** `curl http://<driver>:<PORT>/spark/continuity-monarch`.
 
+#### X2 decode
+
+**X2 decode** in Continuity's resolution popup, the row after ReDetail, writes a render at twice the width and height. The render samples at its usual size. The [MiniMax-H3-X2-Detail](https://huggingface.co/speach1sdef178/MiniMax-H3-X2-Detail-VAE) VAE then decodes it at twice the size, face pass included, and the decode is split across the Sparks.
+
+- **Install the weights**, once, on the driver Spark, then copy them to the others:
+
+  ```
+  ./spark-comfyui.sh recipe install vae_h3_x2_detail
+  ./spark-comfyui.sh cluster models sync MiniMax-H3-X2-Detail-v1
+  ```
+- **Turn it on per node** in the resolution popup. It is off unless picked, and off it changes nothing. It and ReDetail are one or the other.
+- **Keep the stock `minimax_h3_video_vae_fp16` picked as the render's VAE.** A render with the X2 file picked there is refused.
+- **Not yet supported with:** supplied clips, motion fix, the guide-LoRA, neural, screens and hires refine passes, still images and LTX. Such a render is refused before it samples.
+
 ### Day to day
 
 | Task | Command |

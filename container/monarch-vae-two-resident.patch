@@ -1,0 +1,86 @@
+diff --git a/src/dgx_monarch/actor/vae_decode.py b/src/dgx_monarch/actor/vae_decode.py
+--- a/src/dgx_monarch/actor/vae_decode.py
++++ b/src/dgx_monarch/actor/vae_decode.py
+@@ -186,17 +186,50 @@
+         env=describe(vae), load_s=time.perf_counter() - started)
+ 
+ 
++def _drop_spare(worker: Any) -> bool:
++    spare: ResidentVae | None = getattr(worker, "_vae_spare", None)
++    worker._vae_spare = None
++    if spare is None:
++        return False
++    log.info("VAE decode: released spare %s (%.1f GiB)", spare.label, spare.bytes / _GIB)
++    del spare
++    _empty_cache()
++    return True
++
++
+ def _resident(worker: Any, spec: UnitRequest) -> tuple[ResidentVae, bool]:
++    # spark-comfyui-cluster patch: the last two VAEs stay resident. A render that
++    # alternates two VAEs (a stock decode and an X2 decode, then the face pass's
++    # encode and decode) reloaded a 5 GB file on every switch. The one not in use
++    # is kept as the spare while the next load still fits beside it, priced by
++    # _load against MemAvailable as before; when it does not fit the spare goes
++    # first, which is the one-VAE behaviour.
+     key = (spec.folder, spec.name, spec.signature, str(spec.dtype), _metadata_digest(spec.metadata))
+     held: ResidentVae | None = getattr(worker, "_vae_resident", None)
+     if held is not None and held.key == key:
+         return held, False
+-    drop_resident(worker)
+-    worker._vae_resident = _load(worker, spec)
+-    log.info("VAE decode: loaded %s (%s, %.1f GiB) in %.1f s for Worker-assisted decode",
+-             worker._vae_resident.label, worker._vae_resident.dtype,
+-             worker._vae_resident.bytes / _GIB, worker._vae_resident.load_s)
+-    return worker._vae_resident, True
++    spare: ResidentVae | None = getattr(worker, "_vae_spare", None)
++    if spare is not None and spare.key == key:
++        worker._vae_resident, worker._vae_spare = spare, held
++        log.info("VAE decode: switched to resident %s (spare: %s)", spare.label,
++                 held.label if held is not None else "none")
++        return spare, False
++    from .frame_interp import drop_resident as drop_interp
++
++    drop_interp(worker)
++    _drop_spare(worker)
++    worker._vae_resident, worker._vae_spare = None, held
++    try:
++        loaded = _load(worker, spec)
++    except Decline:
++        if not _drop_spare(worker):
++            raise
++        loaded = _load(worker, spec)
++    worker._vae_resident = loaded
++    log.info("VAE decode: loaded %s (%s, %.1f GiB) in %.1f s for Worker-assisted decode (spare: %s)",
++             loaded.label, loaded.dtype, loaded.bytes / _GIB, loaded.load_s,
++             worker._vae_spare.label if worker._vae_spare is not None else "none")
++    return loaded, True
+ 
+ 
+ def _decode(worker: Any, held: ResidentVae, spec: UnitRequest) -> Any:
+@@ -287,10 +320,11 @@
+     from .frame_interp import drop_resident as drop_interp
+ 
+     drop_interp(worker)
++    dropped_spare = _drop_spare(worker)  # spark-comfyui-cluster patch
+     held: ResidentVae | None = getattr(worker, "_vae_resident", None)
+     worker._vae_resident = None
+     if held is None:
+-        return False
++        return dropped_spare
+     log.info("VAE decode: released %s (%.1f GiB)", held.label, held.bytes / _GIB)
+     del held
+     _empty_cache()
+@@ -300,6 +334,10 @@
+ def status_block(worker: Any) -> dict:
+     """The resident decode VAE as ``status()`` reports it, for capacity readers."""
+     held: ResidentVae | None = getattr(worker, "_vae_resident", None)
++    spare: ResidentVae | None = getattr(worker, "_vae_spare", None)  # spark-comfyui-cluster patch
++    spare_bytes = spare.bytes if spare is not None else 0
+     if held is None:
+-        return {"resident": None, "bytes": 0}
+-    return {"resident": held.label, "bytes": held.bytes, "dtype": held.dtype}
++        return {"resident": None, "bytes": spare_bytes,
++                "spare": spare.label if spare is not None else None}
++    return {"resident": held.label, "bytes": held.bytes + spare_bytes, "dtype": held.dtype,
++            "spare": spare.label if spare is not None else None}

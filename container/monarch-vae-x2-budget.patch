@@ -1,0 +1,259 @@
+diff --git a/src/dgx_monarch/vae_decode_route.py b/src/dgx_monarch/vae_decode_route.py
+index fef7a1d..d76a42d 100644
+--- a/src/dgx_monarch/vae_decode_route.py
++++ b/src/dgx_monarch/vae_decode_route.py
+@@ -232,6 +232,17 @@ def _interrupt() -> None:
+     mm.throw_exception_if_processing_interrupted()
+ 
+ 
++def _mem_available() -> int:
++    """MemAvailable in bytes (spark-comfyui-cluster patch); 0 when unreadable."""
++    try:
++        with open("/proc/meminfo", encoding="ascii") as handle:
++            for line in handle:
++                if line.startswith("MemAvailable:"):
++                    return int(line.split()[1]) * 1024
++    except (OSError, ValueError):
++        pass
++    return 0
++
+ class _Route:
+     """One stock decode call routed over the Workers."""
+ 
+@@ -284,8 +295,17 @@ class _Route:
+             publish(self.record)
+ 
+     @staticmethod
+-    def _board(shapes: list[tuple[int, ...]], dtype: Any) -> UnitBoard:
+-        """A board whose budget charges each unit the bytes of its expected reply."""
++    def _board(shapes: list[tuple[int, ...]], dtype: Any, scale: float = 1.0) -> UnitBoard:
++        """A board whose budget charges each unit the bytes of its expected reply.
++
++        spark-comfyui-cluster patch: ``scale`` multiplies the budget. An H3
++        decoder whose head emits a 2x2 sub-pixel block (12 channels, not 3)
++        returns four times the bytes per unit; at the stock budget the window
++        ahead of the loop fell from 8 units to 2 and the Workers mostly waited.
++        Scaled by the channel ratio the window is the stock one again. Capped at
++        a quarter of MemAvailable, never under the stock budget; scale 1 is the
++        stock board exactly.
++        """
+         import math
+ 
+         import torch
+@@ -293,8 +313,11 @@ class _Route:
+         from .vae_decode_remote import REPLY_BUDGET_BYTES
+ 
+         size = torch.empty((), dtype=dtype).element_size()
++        budget = REPLY_BUDGET_BYTES
++        if scale > 1.0:
++            budget = max(REPLY_BUDGET_BYTES, min(int(REPLY_BUDGET_BYTES * scale), _mem_available() // 4))
+         return UnitBoard(len(shapes), unit_bytes=[math.prod(shape) * size for shape in shapes],
+-                         budget_bytes=REPLY_BUDGET_BYTES)
++                         budget_bytes=budget)
+ 
+     @contextmanager
+     def _pumps(self, board: UnitBoard, kind: str, inputs: list[Any], output_dtype: Any,
+@@ -305,6 +328,20 @@ class _Route:
+         send = remote.sender(self.handle, self.token, base, inputs)
+         wait = remote.waiter(self.handle)
+         accept = remote.acceptor(reply_dtype, expected)
++        record, ledger = self.record, threading.Lock()
++
++        def unwrap(reply: Any) -> Any:
++            # spark-comfyui-cluster patch: account the Worker's own time and any VAE load.
++            try:
++                rank = int(reply.get("rank"))
++                with ledger:
++                    record.worker_seconds[rank] = record.worker_seconds.get(rank, 0.0) + float(reply.get("seconds") or 0.0)
++                    if reply.get("loaded"):
++                        record.worker_loads.append((rank, float(reply.get("load_s") or 0.0)))
++            except Exception:
++                pass
++            return reply["output"]
++
+         threads = []
+         for rank in self.ranks:
+             if rank in self._retired:
+@@ -313,7 +350,7 @@ class _Route:
+                 target=contextvars.copy_context().run,
+                 args=(pump, board, rank, send, wait),
+                 kwargs={"first_timeout_s": remote.FIRST_UNIT_TIMEOUT_S, "unit_timeout_s": remote.UNIT_TIMEOUT_S,
+-                        "accept": accept, "unwrap": lambda reply: reply["output"]},
++                        "accept": accept, "unwrap": unwrap},
+                 name=f"dgxm-vae-decode-rank{rank}", daemon=True)
+             thread.start()
+             threads.append(thread)
+@@ -331,6 +368,8 @@ class _Route:
+         self.record.local += stats.local
+         self.record.fallback += stats.fallback
+         self.record.budget_waits += stats.budget_waits
++        self.record.loop_wait_s += stats.loop_wait_s  # spark-comfyui-cluster patch
++        self.record.budget_wait_s += stats.budget_wait_s
+         self.record.peak_reply_bytes = max(self.record.peak_reply_bytes, stats.peak_bytes)
+         for rank, count in stats.remote.items():
+             self.record.remote[rank] = self.record.remote.get(rank, 0) + count
+@@ -402,7 +441,8 @@ class _Route:
+             output_buffer.zero_()  # pre-touch from the CPU before the GPU writes it
+         inputs = [window.contiguous().cpu() for window in plan]
+         shapes = [h3_canvas_shape(fsm, window) for window in plan]
+-        board = self._board(shapes, z.dtype)
++        # spark-comfyui-cluster patch: the budget follows the canvas's channels (stock: 3).
++        board = self._board(shapes, z.dtype, scale=max(1.0, int(shapes[0][1]) / 3.0) if shapes else 1.0)
+         replay = H3Replay(board, plan, fsm, max_wait_s=self._wait_s(), check_interrupt=_interrupt)
+         fsm._adaptive_decode = replay
+         try:
+diff --git a/src/dgx_monarch/vae_decode_schedule.py b/src/dgx_monarch/vae_decode_schedule.py
+index 4980a4a..d2de40a 100644
+--- a/src/dgx_monarch/vae_decode_schedule.py
++++ b/src/dgx_monarch/vae_decode_schedule.py
+@@ -58,6 +58,9 @@ class BoardStats:
+     failures: list[RankFailure] = field(default_factory=list)
+     budget_waits: int = 0  # times a rank stopped claiming because the budget was full
+     peak_bytes: int = 0  # most reserved reply bytes at once
++    # spark-comfyui-cluster patch: where a split decode's wall time goes.
++    loop_wait_s: float = 0.0  # the stock loop blocked on a unit a rank still held
++    budget_wait_s: float = 0.0  # rank-seconds spent waiting for room in the budget
+ 
+ 
+ class UnitBoard:
+@@ -130,17 +133,22 @@ class UnitBoard:
+         True once it may claim again, False when no unit is left for any rank.
+         """
+         waited = False
++        since = time.monotonic()
+         with self._cond:
+-            while True:
+-                if self._closed or rank in self._retired or not self._work_left_locked():
+-                    return False
+-                unit = self._next_claimable_locked()
+-                if unit is not None and self._fits_locked(unit):
+-                    return True
+-                if not waited:
+-                    waited = True
+-                    self.stats.budget_waits += 1
+-                self._cond.wait(_POLL_S)
++            try:
++                while True:
++                    if self._closed or rank in self._retired or not self._work_left_locked():
++                        return False
++                    unit = self._next_claimable_locked()
++                    if unit is not None and self._fits_locked(unit):
++                        return True
++                    if not waited:
++                        waited = True
++                        self.stats.budget_waits += 1
++                    self._cond.wait(_POLL_S)
++            finally:
++                if waited:  # spark-comfyui-cluster patch
++                    self.stats.budget_wait_s += time.monotonic() - since
+ 
+     def _release_locked(self, unit: int) -> None:
+         self._reserved -= self._held.pop(unit, 0)
+@@ -203,39 +211,43 @@ class UnitBoard:
+         quiet for ``max_wait_s`` is decoded here too, and the rank is retired.
+         Taking a result frees its share of the budget.
+         """
+-        deadline = time.monotonic() + max(0.0, float(max_wait_s))
++        since = time.monotonic()  # spark-comfyui-cluster patch
++        deadline = since + max(0.0, float(max_wait_s))
+         with self._cond:
+-            self._front = max(self._front, unit + 1)
+-            self._cond.notify_all()  # the window moved with the loop
+-            while True:
+-                state = self._state[unit]
+-                if state == UNCLAIMED:
+-                    self._state[unit] = LOCAL
+-                    self.stats.local += 1
+-                    return False, None
+-                if state == DONE:
+-                    rank = self._owner[unit]
+-                    self.stats.remote[rank] = self.stats.remote.get(rank, 0) + 1
+-                    self._release_locked(unit)
+-                    self._cond.notify_all()
+-                    return True, self._results.pop(unit)
+-                if state == FAILED:
+-                    self.stats.fallback += 1
+-                    self.stats.local += 1
+-                    return False, None
+-                remaining = deadline - time.monotonic()
+-                if remaining <= 0:
+-                    self._retire_locked(
+-                        self._owner[unit], f"no answer for unit {unit} within {max_wait_s:.0f} s")
+-                    self._cond.notify_all()
+-                    continue
+-                self._cond.wait(min(_POLL_S, remaining))
+-                if check_interrupt is not None:
+-                    self._cond.release()
+-                    try:
+-                        check_interrupt()
+-                    finally:
+-                        self._cond.acquire()
++            try:
++                self._front = max(self._front, unit + 1)
++                self._cond.notify_all()  # the window moved with the loop
++                while True:
++                    state = self._state[unit]
++                    if state == UNCLAIMED:
++                        self._state[unit] = LOCAL
++                        self.stats.local += 1
++                        return False, None
++                    if state == DONE:
++                        rank = self._owner[unit]
++                        self.stats.remote[rank] = self.stats.remote.get(rank, 0) + 1
++                        self._release_locked(unit)
++                        self._cond.notify_all()
++                        return True, self._results.pop(unit)
++                    if state == FAILED:
++                        self.stats.fallback += 1
++                        self.stats.local += 1
++                        return False, None
++                    remaining = deadline - time.monotonic()
++                    if remaining <= 0:
++                        self._retire_locked(
++                            self._owner[unit], f"no answer for unit {unit} within {max_wait_s:.0f} s")
++                        self._cond.notify_all()
++                        continue
++                    self._cond.wait(min(_POLL_S, remaining))
++                    if check_interrupt is not None:
++                        self._cond.release()
++                        try:
++                            check_interrupt()
++                        finally:
++                            self._cond.acquire()
++            finally:
++                self.stats.loop_wait_s += time.monotonic() - since
+ 
+ 
+ Send = Callable[[int, int], Any]
+diff --git a/src/dgx_monarch/vae_decode_telemetry.py b/src/dgx_monarch/vae_decode_telemetry.py
+index 2ff2ae0..a56f056 100644
+--- a/src/dgx_monarch/vae_decode_telemetry.py
++++ b/src/dgx_monarch/vae_decode_telemetry.py
+@@ -35,6 +35,11 @@ class DecodeRecord:
+     seconds: float = 0.0
+     budget_waits: int = 0
+     peak_reply_bytes: int = 0
++    # spark-comfyui-cluster patch: what the Workers spent, from their replies.
++    worker_seconds: dict[int, float] = field(default_factory=dict)  # rank -> seconds in its units
++    worker_loads: list[tuple[int, float]] = field(default_factory=list)  # (rank, VAE load seconds)
++    loop_wait_s: float = 0.0  # the stock loop blocked on units the Workers still held
++    budget_wait_s: float = 0.0  # rank-seconds the Workers waited for room in the reply budget
+ 
+     @property
+     def ranks(self) -> int:
+@@ -62,8 +67,14 @@ def info_line(record: DecodeRecord) -> str:
+     shares = ", ".join(f"{count} on rank {rank}" for rank, count in sorted(record.remote.items()) if count)
+     waits = (f"; ranks paused {record.budget_waits} times on the reply budget, "
+              f"{record.peak_reply_bytes / (1 << 30):.2f} GiB held at most" if record.budget_waits else "")
++    # spark-comfyui-cluster patch: the Workers' own time in their units, and any VAE loads.
++    busy = ", ".join(f"rank {rank} {seconds:.1f} s" for rank, seconds in sorted(record.worker_seconds.items()))
++    loads = ", ".join(f"rank {rank} {seconds:.1f} s" for rank, seconds in record.worker_loads)
++    work = (f"; worker time in units: {busy}" if busy else "") + (f"; VAE loads: {loads}" if loads else "")
++    work += (f"; the loop waited {record.loop_wait_s:.1f} s on Worker units, "
++             f"Workers waited {record.budget_wait_s:.1f} s on the budget")
+     return (f"VAE {what} split over {record.ranks} ranks ({record.family}, {node}): "
+-            f"{record.units} units, {record.local} here, {shares}, {record.seconds:.1f} s{waits}")
++            f"{record.units} units, {record.local} here, {shares}, {record.seconds:.1f} s{waits}{work}")
+ 
+ 
+ def warning_line(record: DecodeRecord) -> str | None:

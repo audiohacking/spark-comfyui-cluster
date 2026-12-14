@@ -524,6 +524,15 @@ USER comfy
 # comfy-kitchen INT8 attention as the Workers' Ulysses attention, so a render
 # under Continuity's 'kitchen' attention samples on the cluster. Probed on each
 # rank when built; a failure refuses by name, never runs another kernel.
+# monarch-vae-two-resident.patch: a Worker keeps the last two decode VAEs
+# resident while both fit (priced against MemAvailable as before), so a render
+# that alternates two VAEs (stock and X2 decode) does not reload one per switch.
+# monarch-vae-x2-budget.patch: the reply budget of a split H3 decode scales with
+# the decoder's output channels (an X2 sub-pixel head returns 4x the bytes per
+# unit, which shrank the window ahead of the loop from 11 units to 2), capped at
+# a quarter of MemAvailable; stock decodes keep the stock budget. The decode log
+# line adds the Workers' time in units, their VAE loads, and the seconds the
+# loop and the Workers waited on each other.
 # monarch-frame-interp-split.patch: ComfyUI's Run Frame Interpolation Model
 # node splits its runs of frame pairs over the Workers once a cluster render
 # has armed the mesh. Every unit is the stock node on its own frames (the
@@ -534,7 +543,7 @@ COPY --chown=comfy:0 container/monarch-preview-x0.patch container/monarch-h3-mas
      container/monarch-ulysses-any-world.patch container/monarch-vae-encode-split.patch \
      container/monarch-step-profile.patch container/monarch-h3-block-fuse.patch \
      container/monarch-ck-int8-attention.patch container/monarch-frame-interp-split.patch \
-     /opt/spark/
+     container/monarch-vae-two-resident.patch container/monarch-vae-x2-budget.patch /opt/spark/
 RUN --mount=type=cache,target=/home/comfy/.cache/pip,uid=1000 \
     umask 002 \
  && git clone ${MONARCH_REPO} /opt/monarch-nodes/dgx-monarch \
@@ -559,6 +568,10 @@ RUN --mount=type=cache,target=/home/comfy/.cache/pip,uid=1000 \
       || { echo "monarch-ck-int8-attention.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
  && { git -C /opt/monarch-nodes/dgx-monarch apply /opt/spark/monarch-frame-interp-split.patch \
       || { echo "monarch-frame-interp-split.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
+ && { git -C /opt/monarch-nodes/dgx-monarch apply /opt/spark/monarch-vae-two-resident.patch \
+      || { echo "monarch-vae-two-resident.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
+ && { git -C /opt/monarch-nodes/dgx-monarch apply /opt/spark/monarch-vae-x2-budget.patch \
+      || { echo "monarch-vae-x2-budget.patch does not apply to dgx-monarch ${MONARCH_SHA}; refresh it" >&2; exit 1; }; } \
  && xfw="$(mktemp -d)" \
  && python /opt/monarch-nodes/dgx-monarch/tools/build_xfuser_compat_wheel.py --output-dir "$xfw" \
  && pip install -e "/opt/monarch-nodes/dgx-monarch[tui]" \
@@ -586,6 +599,7 @@ COPY --chown=comfy:0 container/spark-continuity-monarch/__init__.py \
      container/spark-continuity-monarch/memory_guard.py \
      container/spark-continuity-monarch/cluster_errors.py \
      container/spark-continuity-monarch/seam_audio.py \
+     container/spark-continuity-monarch/x2_decode.py \
      /opt/monarch-nodes/spark-continuity-monarch/
 COPY --chown=comfy:0 container/spark-continuity-monarch/example_workflows/ \
      /opt/monarch-nodes/spark-continuity-monarch/example_workflows/
