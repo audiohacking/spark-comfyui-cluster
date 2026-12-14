@@ -828,6 +828,10 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 - **Keep the stock `minimax_h3_video_vae_fp16` picked as the render's VAE.** A render with the X2 file picked there is refused.
 - **Not yet supported with:** supplied clips, motion fix, the guide-LoRA, neural, screens and hires refine passes, still images and LTX. Such a render is refused before it samples.
 
+#### Audio references
+
+An audio reference is cut the way a reference video is: from its trim's start, or the file's, for no longer than the generation. Without a trim, a 10-second shot gets the first 10 seconds of the song, not the whole file. Trim the clip in the editor to pick which seconds. A trim shorter than the shot is used as it is. A video referenced for its sound alone follows the same rule.
+
 ### Day to day
 
 | Task | Command |

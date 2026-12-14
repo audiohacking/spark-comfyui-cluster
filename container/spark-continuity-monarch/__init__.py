@@ -26,6 +26,7 @@ from . import memory_guard
 from . import cluster_errors
 from . import seam_audio
 from . import x2_decode
+from . import audio_window
 
 te_cache.install()  # every workflow's text encodes, Continuity or not
 vae_cache.install()  # every workflow's VAE encodes, Continuity or not
@@ -52,7 +53,8 @@ try:
                                   "memory_guard": memory_guard.status(),
                                   "cluster_heal": cluster_errors.status(),
                                   "seam_audio": seam_audio.status(),
-                                  "x2_decode": x2_decode.status()})
+                                  "x2_decode": x2_decode.status(),
+                                  "audio_window": audio_window.status()})
 
     # Whether X2 decode can be offered: the overlay in place and the file present.
     @server.PromptServer.instance.routes.get("/spark/x2-decode")
@@ -88,6 +90,7 @@ def _settle():
     memory_guard.install()  # dgx-monarch may have loaded after this pack
     seam_audio.install()  # Continuity may have loaded after this pack
     x2_decode.install()  # Continuity may have loaded after this pack
+    audio_window.install()  # Continuity may have loaded after this pack
     installed = continuity_monarch.install()
     if installed:
         monarch_preview.wrap_sampler()
