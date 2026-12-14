@@ -51,6 +51,27 @@ py_install() {
   fi
   pip install -q "$@" </dev/null
 }
+# What the venv holds, one exact requirement per line.
+py_freeze() {
+  if [[ -n "$UV" ]]; then
+    "$UV" pip freeze --python "$VENV_DIR/bin/python" 2>/dev/null
+  else
+    pip freeze 2>/dev/null
+  fi
+}
+# A saved lock of exact versions, from uv's cache volume alone, with no
+# network (see the custom-node requirements step). An empty lock is done.
+py_install_lock() {
+  [[ -n "$UV" ]] || return 1
+  grep -q . "$1" || return 0
+  "$UV" pip install -q --offline --python "$VENV_DIR/bin/python" -r "$1" </dev/null
+}
+
+# The server runs with no internet. Hugging Face libraries read their local
+# cache only, so a node that checks the Hub for updates or metadata does not
+# reach out on every load, and a missing file fails at once instead of
+# downloading.
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
 
 # 1. Manager config FIRST. It only writes user/__manager/config.ini, so it
 #    depends on nothing below it, and everything below depends on it: the
@@ -183,9 +204,33 @@ else
     # URLs are satisfied by presence, which is also all cm-cli does with them
     # (an already-installed node resolves to 'skip'), so a URL entry now
     # short-circuits here instead of paying a round trip on every start.
+    #
+    # A versioned registry entry is satisfied without cm-cli when the node on
+    # disk declares that exact version in its pyproject (a registry install
+    # always carries one), so a pinned node costs no registry round trip and
+    # starts offline. A present @nightly is left as it is.
+    node_version_ok() {
+      local id="${1%%@*}" ver="${1#*@}" d base pname pver
+      [[ "$1" == *://* ]] && return 1
+      for d in "$INSTALL_DIR"/custom_nodes/*/; do
+        d="${d%/}"; base="${d##*/}"
+        [[ -f "$d/pyproject.toml" ]] || continue
+        pname="$(sed -n 's/^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']\([^"'"'"']*\)["'"'"'].*/\1/p' \
+                   "$d/pyproject.toml" | head -1)"
+        [[ "${base,,}" == "${id,,}" || "${pname,,}" == "${id,,}" ]] || continue
+        [[ "$ver" == nightly ]] && return 0
+        pver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*["'"'"']\([^"'"'"']*\)["'"'"'].*/\1/p' \
+                  "$d/pyproject.toml" | head -1)"
+        [[ "$pver" == "$ver" ]]
+        return
+      done
+      return 1
+    }
     node_todo=()
     for entry in "${node_entries[@]}"; do
-      if [[ "$entry" == *@* ]] || ! node_present "$entry"; then
+      if [[ "$entry" == *@* ]]; then
+        node_version_ok "$entry" || node_todo+=("$entry")
+      elif ! node_present "$entry"; then
         node_todo+=("$entry")
       fi
     done
@@ -360,8 +405,9 @@ pin_node() {
   # every file executable, which would otherwise read as a dirty checkout.
   local g=(git -c safe.directory="$dir" -c core.fileMode=false -C "$dir")
   want="$("${g[@]}" rev-parse -q --verify "$ref^{commit}" 2>/dev/null || true)"
-  # A branch pin follows the remote branch, not a stale local one.
-  if [[ -z "$want" || -n "$(timeout 30 "${g[@]}" ls-remote --heads origin "$ref" 2>/dev/null </dev/null || true)" ]]; then
+  # A ref the checkout already resolves is used as it is, with no network;
+  # only a ref it does not know is fetched.
+  if [[ -z "$want" ]]; then
     timeout 120 "${g[@]}" fetch -q --tags origin </dev/null 2>/dev/null \
       || warn "pin $ref: fetching ${dir##*/} failed — using what is on disk"
     want="$("${g[@]}" rev-parse -q --verify "origin/$ref^{commit}" 2>/dev/null \
@@ -452,9 +498,53 @@ else
   info "  ${req_names_txt%, }"
   (( ${#ort_nodes[@]} == 0 )) \
     || info "  CPU onnxruntime skipped for: ${ort_nodes[*]} (the image's GPU wheel serves it)"
-  if py_install "${pip_args[@]}"; then
-    sha256sum "${req_files[@]}" > "$marker"
+  # The lock: after an install, the exact packages it added on top of the
+  # image (a freeze after minus a freeze before; git requirements carry their
+  # commit) are kept on the cache volume, with the uv cache that holds their
+  # files. The next fresh container installs that lock with no network, so a
+  # start needs no internet. Resolving the requirement files themselves
+  # cannot work offline: a git requirement at HEAD and an unpinned version
+  # are only answered by the index. The lock is keyed to the requirement
+  # files and to the image's own packages; a new image or a changed node
+  # goes online first, and when that fails the last lock still serves.
+  # A node whose requirements cannot be installed at all (a package with no
+  # build for this machine) still gets a lock of everything else, marked
+  # partial: an offline start rebuilds what the online one managed, and a
+  # start with network retries the rest, as before.
+  lock_dir="$HOME/.cache/spark/node-reqs"
+  req_sum="$(sha256sum "${req_files[@]}")"
+  base_freeze="$(py_freeze)"
+  lock_key="$(printf '%s\n%s\n' "$req_sum" "$base_freeze" | sha256sum | cut -d' ' -f1)"
+  lock_match=0
+  [[ -f "$lock_dir/lock.txt" && "$(cat "$lock_dir/key" 2>/dev/null)" == "$lock_key" ]] && lock_match=1
+  save_lock() {  # $1: full | partial
+    if mkdir -p "$lock_dir" 2>/dev/null \
+       && comm -13 <(sort <<<"$base_freeze") <(py_freeze | sort) > "$lock_dir/lock.txt.new" \
+       && mv -f "$lock_dir/lock.txt.new" "$lock_dir/lock.txt" \
+       && echo "$1" > "$lock_dir/state" && echo "$lock_key" > "$lock_dir/key"; then
+      info "  lock saved ($1): $(grep -c . "$lock_dir/lock.txt") package(s) for offline starts"
+    else
+      warn "could not save the requirements lock — the next fresh start needs the network"
+    fi
+  }
+  if (( lock_match )) && [[ "$(cat "$lock_dir/state" 2>/dev/null)" != partial ]] \
+     && py_install_lock "$lock_dir/lock.txt"; then
+    info "  installed from the saved lock (no network)"
+    echo "$req_sum" > "$marker"
+  elif (( lock_match )) && py_install_lock "$lock_dir/lock.txt"; then
+    info "  installed from the saved lock (no network); retrying what it lacks"
+    if py_install "${pip_args[@]}"; then
+      echo "$req_sum" > "$marker"
+      save_lock full
+    else
+      warn "some node requirements still cannot be installed — the saved lock is in place"
+    fi
+  elif py_install "${pip_args[@]}"; then
+    echo "$req_sum" > "$marker"
+    save_lock full
   else
+    [[ -f "$lock_dir/lock.txt" ]] && py_install_lock "$lock_dir/lock.txt" \
+      && warn "requirements changed but could not be installed online — installed the last lock first"
     warn "combined install failed — retrying per node to isolate it"
     req_fail=0
     for i in "${!req_files[@]}"; do
@@ -464,7 +554,12 @@ else
         || { warn "installing requirements for custom node $node failed — the node may not load"; req_fail=1; }
     done
     # No marker after a failure: every start retries until the set heals.
-    (( req_fail )) || sha256sum "${req_files[@]}" > "$marker"
+    if (( req_fail )); then
+      save_lock partial
+    else
+      echo "$req_sum" > "$marker"
+      save_lock full
+    fi
   fi
 fi
 

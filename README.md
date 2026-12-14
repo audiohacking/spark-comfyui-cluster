@@ -371,6 +371,18 @@ Every install of this fork gets [Continuity](https://github.com/roadmaus/ComfyUI
 - **Opting out:** `SPARK_DEFAULT_NODES=0` skips the list. Uninstalling it through Manager only lasts until the next start, because the list then installs it again.
 - **Changing the defaults:** edit `container/default-nodes.list` in the repo and run `update`. The change reaches every Spark with the image.
 
+### Bundled by default: Steppe
+
+The same list installs [Steppe](https://github.com/TensorForger/ComfyUI-Steppe) 1.4.1, a generative latent upscaler for MiniMax H3 video. It doubles the resolution, the frame rate or both, with no second sampling pass, and the H3 VAE decodes the result directly. The rules above apply to it too.
+
+Put the weights from [Steppe-H3-Video](https://huggingface.co/TensorForger/Steppe-H3-Video) in `models/latent_upscale_models/`. `steppe_h3_video_259M_4step.safetensors` is the fast default and `steppe_h3_video_259M_base.safetensors` gives the best quality. Then wire it between the sampler and the decode:
+
+`H3 sampler → Separate AV Latent (video) → Load Steppe Upscaler + Steppe Upscale Latent → VAE Decode`
+
+Route the audio around the upscaler. If you enable **temporal**, set the video's fps to twice the input. Temporal needs at least 22 input frames.
+
+The server runs with no internet, so Steppe never downloads anything: a model that is not in that folder fails to load.
+
 ## Recipes
 
 A workflow file does not say what it needs. It names models by bare filename, with no path, no URL and no hash, and the destination folder is only implied by the loader node, which breaks entirely for subgraphs. A recipe says all of it.

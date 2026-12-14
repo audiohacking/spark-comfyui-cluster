@@ -8,3 +8,8 @@
 # SPARK_DEFAULT_NODES=0 skips this list.
 
 https://github.com/roadmaus/ComfyUI-Continuity
+
+# Steppe: generative latent upscaler for MiniMax-H3 video (2x resolution and/or
+# 2x frame rate, decoded directly by the H3 VAE). Weights go in
+# models/latent_upscale_models/ (huggingface.co/TensorForger/Steppe-H3-Video).
+steppe@1.4.1
