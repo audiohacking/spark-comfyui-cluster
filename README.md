@@ -804,7 +804,9 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 - **Start from the template:** **Workflow → Browse Templates → spark-continuity-monarch → "Continuity - MiniMax H3 on the DGX cluster"**, or open any Continuity workflow.
 - **What runs where:** the main pass runs on the cluster. These run on the driver Spark:
   - the face, refine, re-detail and seam-restore passes;
-  - any shot with a turbo lead-in, a non-default sigma shift, a sound seam, a ControlNet guide or a model-patch accelerator.
+  - any shot with a turbo lead-in, a non-default sigma shift, a ControlNet guide or a model-patch accelerator.
+
+  Seams run on the cluster, picture and sound alike. A sound seam travels as an audio keyframe in the shot's conditioning, which ComfyUI's own MiniMax H3 code lays out on every Spark. The log line `blended sound seams sample on the cluster` at startup confirms it.
 
   `comfyui_<PORT>.log` lists what ran where.
 - **Attention:** Continuity's `default`, `sage` and `kitchen` attention all sample on the cluster. `kitchen` runs the same Comfy Kitchen INT8 kernel on every Spark. If the cluster cannot run it, the render samples on the cluster with Sage attention instead, and the log says so. `sla` sparse attention samples on the driver Spark.
@@ -813,6 +815,7 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 - **Memory:** a render with a local pass loads a second copy of the model on the driver Spark, about 21 GB for H3 int8. Keep that much free there.
 - **Opting out:** `SPARK_CONTINUITY_MONARCH=0` in `spark-comfyui.env` keeps Continuity renders on the driver's GPU.
 - **Status:** `curl http://<driver>:<PORT>/spark/continuity-monarch`.
+- **Results:** a piece of several shots is one item in ComfyUI's job list and asset panel, the finished piece, and downloads as that mp4. Each shot's own take is still saved in `continuity/renders/<family>/takes/` and listed on its own.
 
 #### X2 decode
 
@@ -831,6 +834,12 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
 #### Audio references
 
 An audio reference is cut the way a reference video is: from its trim's start, or the file's, for no longer than the generation. Without a trim, a 10-second shot gets the first 10 seconds of the song, not the whole file. Trim the clip in the editor to pick which seconds. A trim shorter than the shot is used as it is. A video referenced for its sound alone follows the same rule.
+
+An audio reference with the default take, or **copy**, is also kept as the shot's own sound: it is laid on the sound lane at the shot's start, so the render's soundtrack is that recording rather than new audio in its style, and the picture is generated to it (lip sync to a vocal, cuts to a beat). Give each shot its own trim to carry a song across several shots. The **voice**, **music** and **ambience** takes stay references: the model writes new audio like them. Anything you lay on the sound lane yourself takes precedence for the shots it covers.
+
+#### Presets
+
+`presets/spark.continuity-presets.json` holds starter presets for setups proven on the cluster, such as lip sync to a supplied song. To add them, open Continuity's preset library, click **Import** and pick the file. They land in the **Spark** folder. Each preset's note says what to attach. The lip-sync set has a single shot, a next shot that continues picture and sound, and a whole three-shot piece. Import the file again after an update to get new ones; importing adds copies and never overwrites.
 
 ### Day to day
 

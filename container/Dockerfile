@@ -601,6 +601,8 @@ COPY --chown=comfy:0 container/spark-continuity-monarch/__init__.py \
      container/spark-continuity-monarch/seam_audio.py \
      container/spark-continuity-monarch/x2_decode.py \
      container/spark-continuity-monarch/audio_window.py \
+     container/spark-continuity-monarch/audio_lock.py \
+     container/spark-continuity-monarch/piece_preview.py \
      /opt/monarch-nodes/spark-continuity-monarch/
 COPY --chown=comfy:0 container/spark-continuity-monarch/example_workflows/ \
      /opt/monarch-nodes/spark-continuity-monarch/example_workflows/

@@ -27,6 +27,8 @@ from . import cluster_errors
 from . import seam_audio
 from . import x2_decode
 from . import audio_window
+from . import audio_lock
+from . import piece_preview
 
 te_cache.install()  # every workflow's text encodes, Continuity or not
 vae_cache.install()  # every workflow's VAE encodes, Continuity or not
@@ -54,7 +56,9 @@ try:
                                   "cluster_heal": cluster_errors.status(),
                                   "seam_audio": seam_audio.status(),
                                   "x2_decode": x2_decode.status(),
-                                  "audio_window": audio_window.status()})
+                                  "audio_window": audio_window.status(),
+                                  "audio_lock": audio_lock.status(),
+                                  "piece_preview": piece_preview.status()})
 
     # Whether X2 decode can be offered: the overlay in place and the file present.
     @server.PromptServer.instance.routes.get("/spark/x2-decode")
@@ -91,6 +95,8 @@ def _settle():
     seam_audio.install()  # Continuity may have loaded after this pack
     x2_decode.install()  # Continuity may have loaded after this pack
     audio_window.install()  # Continuity may have loaded after this pack
+    audio_lock.install()  # Continuity may have loaded after this pack
+    piece_preview.install()  # ComfyUI core; idempotent
     installed = continuity_monarch.install()
     if installed:
         monarch_preview.wrap_sampler()

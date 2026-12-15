@@ -153,16 +153,25 @@ def accel_blocker(acceleration):
     return None
 
 
-def run_blocker(compiled, splits, sampling, anchors_anywhere):
-    """Why one generation's main pass stays local, or None."""
+def run_blocker(compiled, splits, sampling, anchors_anywhere, audio_anchors=False):
+    """Why one generation's main pass stays local, or None.
+
+    A blended sound seam reaches the cluster the way it reaches Continuity's
+    Raylight backend: the segment node, built with no model here, moves the
+    seam's audio tail from the reference span to a native audio keyframe in
+    the conditioning (encode._native_audio_seams), which ComfyUI's own
+    MiniMax H3 payload code lays out on every Worker. Only a ComfyUI whose
+    layout fails Continuity's probe (payload.CORE_AUDIO_ANCHORS) still needs
+    the local forward wrapper, as `raylight.refuse_run` says."""
     if splits:
         return "the turbo lead-in samples the opening steps on a second copy of the weights"
     if sampling.shifted():
         return (f"the sigma shift (video {sampling.shift_video}, audio "
                 f"{sampling.shift_audio}) is off the checkpoint's, and dgx-monarch "
                 f"carries one SD3-style shift, not H3's pair")
-    if compiled.continues_audio or compiled.ends_on_audio:
-        return "the sound seam is anchored by a wrapper on the local forward pass"
+    if (compiled.continues_audio or compiled.ends_on_audio) and not audio_anchors:
+        return ("the sound seam is anchored by a wrapper on the local forward pass "
+                "(this ComfyUI fails Continuity's native audio-anchor probe)")
     if not anchors_anywhere and (compiled.continues or compiled.ends_on):
         return "this ComfyUI anchors picture seams with a wrapper on the local forward pass"
     if getattr(compiled, "guide", None):
@@ -298,6 +307,10 @@ def _wrap(cls, mods):
     lora_mod = mods["lora"]
     orig = {name: getattr(cls, name) for name in _HOOKS}
     anchors_anywhere = getattr(payload_mod, "CORE_ANCHORS_ANYWHERE", False)
+    audio_anchors = getattr(payload_mod, "CORE_AUDIO_ANCHORS", False)
+    log.info("Continuity: blended sound seams sample %s",
+             "on the cluster (native audio anchors)" if audio_anchors
+             else "on this Spark (this ComfyUI fails the native audio-anchor probe)")
 
     def local(weights):
         """The same weights, as Continuity's one-card path reads them."""
@@ -331,7 +344,7 @@ def _wrap(cls, mods):
         loras, why = cluster_loras(self, payload, compiled)
         why = (why or accel_blocker(acceleration)
                or run_blocker(compiled, run.within(sampling, compiled, payload),
-                              sampling, anchors_anywhere))
+                              sampling, anchors_anywhere, audio_anchors))
         if why is None and not links.monarch.claims(Models.key(compiled.checkpoint, loras)):
             why = "the cluster already holds another checkpoint or LoRA stack for this render"
         decision = (loras, None) if why is None else (None, why)
