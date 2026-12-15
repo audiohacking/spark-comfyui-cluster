@@ -1,0 +1,63 @@
+{
+  "recipe": 1,
+  "id": "lipsync",
+  "name": "Lip sync",
+  "blurb": "A singer from one picture, lip-syncing to a song you supply. The song is split across the scenes automatically and stays in sync across every seam.",
+  "proven": "Measured on the cluster: 3 scenes x 10 s, 28.5 s of song, 13:08 with Turbo.",
+  "fields": [
+    { "key": "picture", "type": "image", "label": "Singer", "required": true,
+      "help": "A clear picture of the face. The shot's lighting and setting follow it." },
+    { "key": "song", "type": "audio", "label": "Song", "required": true, "trim": true,
+      "help": "Trim it to the part to sing. A clean vocal works best; no lyrics needed." },
+    { "key": "scene", "type": "choice", "label": "Scene length", "default": 10,
+      "options": [ { "value": 5, "label": "5 s" }, { "value": 10, "label": "10 s" } ],
+      "help": "Longer scenes mean fewer seams." },
+    { "key": "look", "type": "text", "label": "Shot (optional)",
+      "placeholder": "e.g. on a dim stage under a warm spotlight",
+      "help": "Leave empty to keep the picture's own setting." },
+    { "key": "turbo", "type": "toggle", "label": "Turbo (8 steps)", "default": true },
+    { "key": "face", "type": "toggle", "label": "Face pass", "default": false,
+      "help": "Re-draws the face close up after each scene. Off in the measured render." },
+    { "key": "face_canvas", "type": "choice", "label": "Face canvas", "default": 768, "show_if": "face",
+      "options": [ { "value": 512, "label": "512" }, { "value": 768, "label": "768" } ] },
+    { "key": "face_denoise", "type": "number", "label": "Face strength", "default": 0.45, "show_if": "face",
+      "min": 0.1, "max": 0.9, "step": 0.05, "help": "How much of the face is re-drawn; 0.45 is the usual." },
+    { "key": "x2", "type": "toggle", "label": "X2 decode", "default": false, "needs": "x2-decode",
+      "help": "Decodes at twice the width and height with the X2 Detail VAE." }
+  ],
+  "piece": {
+    "aspect_from": "picture",
+    "short_edge": 768,
+    "audio_tail_s": 1,
+    "turbo": { "field": "turbo" },
+    "face": { "on": { "field": "face" }, "canvas": { "field": "face_canvas" }, "denoise": { "field": "face_denoise" } },
+    "x2": { "field": "x2" }
+  },
+  "references": [
+    { "handle": "ref-1", "field": "picture", "on": "piece", "ref_size": "max" },
+    { "handle": "ref-2", "field": "song", "on": "piece" }
+  ],
+  "scenes": { "split": "song", "length": { "field": "scene" }, "feather": 22, "continue_audio": true,
+              "checkpoint": "auto" },
+  "estimate": { "minutes_per_scene": 4.4, "when": "turbo" },
+  "prompt": [
+    "subject_definitions:",
+    "<Subject 1> is the singer from @ref-1.",
+    "",
+    "summary:",
+    "<Subject 1> sings directly to the camera, lip-syncing to @ref-2.",
+    "",
+    "retention_analysis:",
+    "@ref-1 (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.",
+    "",
+    "detailed_description:",
+    "[Shot 1] {{#look}}Medium close-up, fixed camera. {{look|sentence}}{{/look}}{{^look}}Medium close-up, fixed camera, the environment and lighting of @ref-1.{{/look}} From the first frame <Subject 1> faces the camera and sings along with @ref-2: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.",
+    "",
+    "overall_soundscape:",
+    "@ref-2 only. No added speech, ambience or sound effects.",
+    "",
+    "non_diegetic_music:",
+    "N/A",
+    ""
+  ]
+}

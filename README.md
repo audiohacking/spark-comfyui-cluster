@@ -843,6 +843,51 @@ An audio reference attached to a single shot with the default take, or **copy**,
 
 `presets/spark.continuity-presets.json` holds starter presets for setups proven on the cluster, such as lip sync to a supplied song. To add them, open Continuity's preset library, click **Import** and pick the file. They land in the **Spark** folder. Each preset's note says what to attach. The lip-sync set has a single shot, a next shot that continues picture and sound, and a whole three-shot piece. Import the file again after an update to get new ones; importing adds copies and never overwrites.
 
+#### Recipes
+
+A recipe builds a whole piece from a few answers. Open it from the node's menu (**Recipes…**, under **Presets…**) or the **Recipes** tab of the preset library. Pick a recipe, fill in the form, and press **Build the piece**. The piece is written into the node, which keeps its models and settings. From there it is an ordinary piece: look over the cards, change anything, and queue it as usual. If the node already has content, press the button a second time to replace it.
+
+Two recipes are built in:
+
+- **Lip sync** takes a picture of the singer and a song trimmed to the part to sing, in scenes of 5 or 10 s. The song is split across the scenes for you.
+- **Character swap** takes a source video of up to 10 s, a picture of the new character, an optional detail picture, and a few words on who they are.
+
+Both forms include **Turbo**, the **Face pass** (on or off, canvas 512 or 768, strength) and **X2 decode**. X2 is shown only when it is installed. Each recipe starts from the settings of the renders it was proven on: the lip-sync face pass starts off, and the swap face pass starts on at 768 / 0.45.
+
+**Adding a recipe needs no code.** A recipe is one JSON file:
+
+1. Select a recipe and press **Save a copy** to download it as a starting point.
+2. Edit the file.
+3. Press **Import…** in the Recipes tab and pick it.
+
+Imported recipes are kept in ComfyUI's user folder under `spark-recipes/`, so you can also put files there directly. They are listed after the built-in ones and marked **yours**, and **Remove** deletes them. A recipe of yours with the same `id` as a built-in one takes its place, which is how to change a built-in default. Remove yours to get the original back. A file that cannot be read is listed with the reason.
+
+The built-in recipes are complete examples: `container/spark-continuity-monarch/web/recipes/lipsync.json` and `swap.json`. The format:
+
+| Key | What it is |
+|---|---|
+| `recipe` | Always `1`. |
+| `id`, `name` | A short name (a-z, 0-9, `-`, `_`) and the title shown in the list. |
+| `blurb`, `proven` | One or two sentences on what it makes, and what it was measured on (optional). |
+| `fields` | The form, in order. Each has a `key`, a `type`, a `label` and an optional `help`. `required: true` marks a field that must be filled; `default` is the starting answer. |
+| `piece` | Settings for the whole piece. `aspect_from` names the picture or video field whose shape sets the aspect (or give `aspect` itself). Also `short_edge`, `audio_tail_s`, `turbo`, `face: {on, canvas, denoise}` and `x2`. |
+| `references` | The files the piece uses. Each has a `handle` (like `ref-1`) and the `field` it comes from. `"on": "piece"` puts it in the piece's references, which is the place for a song every scene shares; otherwise it is attached to the scene. Other keys are copied onto the reference, such as `ref_size` or `track`. A field with `trim` passes its trim along. An optional field left empty is skipped. |
+| `scenes` | Either `{"split": field, "length": seconds}`, which cuts a trimmed video or audio field into chained scenes that continue picture and sound (`feather` and `continue_audio` may also be set), or `{"one": field, "min": 2, "max": 10}`, a single scene as long as the field's trim. |
+| `prompt` | The prompt as a list of lines. `{{key}}` inserts an answer. `{{key\|sentence}}` makes the answer end with one full stop, and `{{key\|clause}}` makes it end without one. `{{#key}}…{{/key}}` is kept only when the answer is given, and `{{^key}}…{{/key}}` only when it is not. Cite references by handle, like `@ref-1`. |
+| `estimate` | Optional: `{"minutes_per_scene": 4.4, "when": "turbo"}` adds a time estimate to the summary. |
+
+Field types:
+
+- `image`, `video`, `audio`: a file from Continuity's picker. Add `trim: true` to open the trim window.
+- `choice`: `options: [{"value", "label"}]`.
+- `text`: one line. `placeholder` is optional, and `fallback` is used when the field is left empty.
+- `toggle`: on or off.
+- `number`: with `min`, `max` and `step`.
+
+Two keys control when a field is shown. `show_if: key` hides it while that toggle is off. `needs: "x2-decode"` shows it only where X2 is installed.
+
+A setting in `piece` can be a fixed value, `{"field": key}` to take an answer, or `{"if": key, "then": a, "else": b}` to depend on whether an answer is given.
+
 ### Day to day
 
 | Task | Command |
