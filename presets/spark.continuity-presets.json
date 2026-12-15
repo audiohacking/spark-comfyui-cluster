@@ -1,0 +1,89 @@
+{
+  "kind": "continuity.presets",
+  "version": 1,
+  "presets": [
+    {
+      "name": "Lip sync — sing to the supplied audio, 10 s",
+      "scope": "shot",
+      "note": "Lip sync to a song or voice you supply, with a picture of the singer. Attach the picture as a reference and the audio as a reference with the default take; trim the audio to the seconds this shot sings (a clean vocal stem works best). The audio is kept as the shot's own soundtrack and the face is generated to it. No lyrics needed: the mouth follows the vocal approximately, not phoneme by phoneme. Make the shot about as long as the trimmed audio.",
+      "folder": "Spark",
+      "data": {
+        "prompt": {
+          "prompt": "subject_definitions:\n<Subject 1> is the singer from <Picture 1>.\n\nsummary:\n<Subject 1> sings directly to the camera, lip-syncing to the existing vocal track.\n\nretention_analysis:\n<Picture 1> (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.\n\ndetailed_description:\n[Shot 1] Medium close-up, fixed camera, the environment and lighting of <Picture 1>. From the first frame <Subject 1> faces the camera and sings along with the vocals already on the soundtrack: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.\n\noverall_soundscape:\nThe supplied vocal track only. No added speech, ambience or sound effects.\n\nnon_diegetic_music:\nN/A\n"
+        },
+        "shot": {
+          "duration_s": 10,
+          "checkpoint": "auto",
+          "continue": false,
+          "continue_audio": false
+        }
+      }
+    },
+    {
+      "name": "Lip sync — next card, continues picture and sound, 10 s",
+      "scope": "shot",
+      "note": "The next card of a lip-sync piece: it continues the card in front, picture and sound, with a 22-frame blend, and runs on the cluster. Attach the same picture, and the same audio as a reference with the default take, trimmed to start where the previous card's trim ends. Each card keeps its stretch of the song as its own soundtrack, and the seams carry it across.",
+      "folder": "Spark",
+      "data": {
+        "prompt": {
+          "prompt": "subject_definitions:\n<Subject 1> is the singer from <Picture 1>.\n\nsummary:\n<Subject 1> sings directly to the camera, lip-syncing to the existing vocal track.\n\nretention_analysis:\n<Picture 1> (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.\n\ndetailed_description:\n[Shot 1] Medium close-up, fixed camera, the environment and lighting of <Picture 1>. From the first frame <Subject 1> faces the camera and sings along with the vocals already on the soundtrack: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.\n\noverall_soundscape:\nThe supplied vocal track only. No added speech, ambience or sound effects.\n\nnon_diegetic_music:\nN/A\n"
+        },
+        "shot": {
+          "duration_s": 10,
+          "checkpoint": "auto",
+          "continue": true,
+          "continue_audio": true,
+          "feather": 22
+        }
+      }
+    },
+    {
+      "name": "Lip sync piece — 3 cards, 28.5 s of song",
+      "scope": "piece",
+      "note": "Three 10-second cards of one singer lip-syncing to a song you supply, about 28.5 s in all, rendered as one piece on the cluster (measured: 13:08 on three Sparks with Turbo, 8 steps). After applying: turn Turbo on; on each card attach the singer's picture as a reference and the song as an audio reference with the default take; trim the song card by card so the trims follow on: card 1 0 to 10.125 s, card 2 10.125 to 19.333 s, card 3 19.333 to 28.542 s (cards 2 and 3 deliver 9.2 s each, because the 22-frame blend re-makes 0.92 s of the card in front). Each card keeps its stretch of the song as its own soundtrack and the seams carry picture and sound across.",
+      "folder": "Spark",
+      "data": {
+        "look": {
+          "aspect": "3:4",
+          "short_edge": 768
+        },
+        "prompt": {
+          "prompt": ""
+        },
+        "strip": {
+          "render": "chained",
+          "audio_tail_s": 1,
+          "segments": [
+            {
+              "prompt": "subject_definitions:\n<Subject 1> is the singer from <Picture 1>.\n\nsummary:\n<Subject 1> sings directly to the camera, lip-syncing to the existing vocal track.\n\nretention_analysis:\n<Picture 1> (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.\n\ndetailed_description:\n[Shot 1] Medium close-up, fixed camera, the environment and lighting of <Picture 1>. From the first frame <Subject 1> faces the camera and sings along with the vocals already on the soundtrack: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.\n\noverall_soundscape:\nThe supplied vocal track only. No added speech, ambience or sound effects.\n\nnon_diegetic_music:\nN/A\n",
+              "duration_s": 10,
+              "checkpoint": "auto",
+              "assets": [],
+              "loras": []
+            },
+            {
+              "prompt": "subject_definitions:\n<Subject 1> is the singer from <Picture 1>.\n\nsummary:\n<Subject 1> sings directly to the camera, lip-syncing to the existing vocal track.\n\nretention_analysis:\n<Picture 1> (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.\n\ndetailed_description:\n[Shot 1] Medium close-up, fixed camera, the environment and lighting of <Picture 1>. From the first frame <Subject 1> faces the camera and sings along with the vocals already on the soundtrack: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.\n\noverall_soundscape:\nThe supplied vocal track only. No added speech, ambience or sound effects.\n\nnon_diegetic_music:\nN/A\n",
+              "duration_s": 10,
+              "checkpoint": "auto",
+              "assets": [],
+              "loras": [],
+              "continue": true,
+              "continue_audio": true,
+              "feather": 22
+            },
+            {
+              "prompt": "subject_definitions:\n<Subject 1> is the singer from <Picture 1>.\n\nsummary:\n<Subject 1> sings directly to the camera, lip-syncing to the existing vocal track.\n\nretention_analysis:\n<Picture 1> (reference image): fully_preserved - face, hairstyle, outfit and lighting of <Subject 1>.\n\ndetailed_description:\n[Shot 1] Medium close-up, fixed camera, the environment and lighting of <Picture 1>. From the first frame <Subject 1> faces the camera and sings along with the vocals already on the soundtrack: mouth opening and closing with each sung phrase, lips closed and still while the vocal pauses, natural breaths between phrases, subtle head movement and expression following the melody.\n\noverall_soundscape:\nThe supplied vocal track only. No added speech, ambience or sound effects.\n\nnon_diegetic_music:\nN/A\n",
+              "duration_s": 10,
+              "checkpoint": "auto",
+              "assets": [],
+              "loras": [],
+              "continue": true,
+              "continue_audio": true,
+              "feather": 22
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
