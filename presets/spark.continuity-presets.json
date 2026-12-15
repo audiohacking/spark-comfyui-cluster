@@ -5,7 +5,7 @@
     {
       "name": "Lip sync — sing to the supplied audio, 10 s",
       "scope": "shot",
-      "note": "Lip sync to a song or voice you supply, with a picture of the singer. Attach the picture as a reference and the audio as a reference with the default take; trim the audio to the seconds this shot sings (a clean vocal stem works best). The audio is kept as the shot's own soundtrack and the face is generated to it. No lyrics needed: the mouth follows the vocal approximately, not phoneme by phoneme. Make the shot about as long as the trimmed audio.",
+      "note": "One shot of lip sync to a song or voice you supply. Attach the singer's picture as a reference, and the song either to this shot (Add audio) or, for a piece of several shots, once to the piece's references so it is split across them automatically. Trim the song to where it should start; leave the take on its default. A clean vocal stem works best. No lyrics needed: the mouth follows the vocal approximately, not phoneme by phoneme.",
       "folder": "Spark",
       "data": {
         "prompt": {
@@ -22,7 +22,7 @@
     {
       "name": "Lip sync — next card, continues picture and sound, 10 s",
       "scope": "shot",
-      "note": "The next card of a lip-sync piece: it continues the card in front, picture and sound, with a 22-frame blend, and runs on the cluster. Attach the same picture, and the same audio as a reference with the default take, trimmed to start where the previous card's trim ends. Each card keeps its stretch of the song as its own soundtrack, and the seams carry it across.",
+      "note": "The next shot of a lip-sync piece: continues the shot in front, picture and sound, with a 22-frame blend, on the cluster. Put the song once on the piece's references (not on each shot): it is split across the shots automatically and stays in sync across this seam.",
       "folder": "Spark",
       "data": {
         "prompt": {
@@ -40,7 +40,7 @@
     {
       "name": "Lip sync piece — 3 cards, 28.5 s of song",
       "scope": "piece",
-      "note": "Three 10-second cards of one singer lip-syncing to a song you supply, about 28.5 s in all, rendered as one piece on the cluster (measured: 13:08 on three Sparks with Turbo, 8 steps). After applying: turn Turbo on; on each card attach the singer's picture as a reference and the song as an audio reference with the default take; trim the song card by card so the trims follow on: card 1 0 to 10.125 s, card 2 10.125 to 19.333 s, card 3 19.333 to 28.542 s (cards 2 and 3 deliver 9.2 s each, because the 22-frame blend re-makes 0.92 s of the card in front). Each card keeps its stretch of the song as its own soundtrack and the seams carry picture and sound across.",
+      "note": "Three 10-second shots of one singer lip-syncing to a song you supply, about 28.5 s in all, rendered as one piece on the cluster (measured: 13:08 on three Sparks with Turbo, 8 steps). After applying: 1) open the Timeline and, under the piece's references, + Add the song and the singer's picture; 2) trim the song to where the piece should start; 3) in the piece prompt type @ and pick the picture, so every shot sees it; 4) turn Turbo on. The song is split across the shots automatically and stays in sync across the seams; nothing is set per shot. Add or remove shots and it re-splits.",
       "folder": "Spark",
       "data": {
         "look": {

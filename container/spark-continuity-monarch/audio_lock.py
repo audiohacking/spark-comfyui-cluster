@@ -76,17 +76,47 @@ def _wants_lock(asset):
     return sound and (asset.get("takes") or "full") in LOCKED_TAKES and bool(asset.get("filename"))
 
 
+def _gaps(taken, total):
+    """The stretches of [0, total) no block covers, in frames."""
+    gaps, at = [], 0
+    for a, b in sorted(taken):
+        if a > at:
+            gaps.append((at, min(a, total)))
+        at = max(at, b)
+    if at < total:
+        gaps.append((at, total))
+    return [(a, b) for a, b in gaps if b > a]
+
+
+def _song(piece):
+    """The piece's soundtrack: the first pool reference that asks for the
+    sound itself, or None."""
+    return next((a for a in piece.get("assets") or [] if _wants_lock(a)), None)
+
+
+def _song_window(asset, media):
+    """(start, end) seconds of the song file the piece may use."""
+    trim = asset.get("trim") or {}
+    start = float(trim.get("start") or 0.0)
+    end = float(trim["end"]) if trim.get("end") is not None else None
+    file_s = _file_seconds(media, asset["filename"])
+    if file_s is not None:
+        end = file_s if end is None else min(end, file_s)
+    return start, end
+
+
 def lock(compiler, media, sound, data):
-    """-> (piece, notes): `data` with its shots' audio references laid on the
-    lane, or `data` itself when there is nothing to lay down."""
+    """-> (piece, notes, song): `data` with its audio laid on the lane, or
+    `data` itself when there is nothing to lay down. `song` is the piece
+    soundtrack's (filename, start, end) when one was laid, for `_cut_song`."""
     if not isinstance(data, dict):
-        return data, []
+        return data, [], None
     piece = compiler.as_piece(copy.deepcopy(data))
     segments = piece.get("segments")
-    if not isinstance(segments, list) or not any(
+    if not isinstance(segments, list) or not (_song(piece) or any(
             isinstance(s, dict) and any(_wants_lock(a) for a in s.get("assets") or [])
-            for s in segments):
-        return data, []
+            for s in segments)):
+        return data, [], None
 
     rules = compiler.rules_of(piece)
     segments = compiler.timeline_segments(piece)
@@ -95,8 +125,9 @@ def lock(compiler, media, sound, data):
     total = sum(w.frames for w in windows)
     lane = list(piece.get("sound") or [])
     taken = [(b.at, b.end) for b in sound.parse(lane, rules, max(total, 1))]
-    notes = []
+    notes, laid, song = [], 0, None
 
+    # 1. A shot's own audio reference: its shot, from its trim start.
     for (start, end), window in zip(runs, windows):
         at = window.at
         for index in range(start, end):
@@ -128,19 +159,80 @@ def lock(compiler, media, sound, data):
                              "short to lay down; it stays a reference")
                 continue
             at_s = span[0] / rules.fps
-            block = {"filename": asset["filename"], "at_s": round(at_s, 3),
-                     "in_s": round(in_s, 3), "out_s": round(in_s + length, 3)}
-            lane.append(block)
+            lane.append({"filename": asset["filename"], "at_s": round(at_s, 3),
+                         "in_s": round(in_s, 3), "out_s": round(in_s + length, 3)})
             taken.append((span[0], span[0] + max(1, round(length * rules.fps))))
             asset["takes"] = "copy"
+            laid += 1
             notes.append(f"@{handle} (shot {index + 1}): {in_s:.2f}-{in_s + length:.2f} s of "
                          f"{asset['filename']} kept as the shot's sound from {at_s:.2f} s")
 
-    if not any("kept as" in n for n in notes):
-        return data, notes
+    # 2. The piece's soundtrack: one song from the pool, laid against the
+    # finished piece's own clock from its trim start, so every pass is handed
+    # the stretch that plays under it (`sound.for_window` cuts it per pass,
+    # seams included). Whatever is already covered keeps its sound.
+    asset = _song(piece)
+    if asset is not None:
+        handle = asset.get("handle") or "?"
+        start, end = _song_window(asset, media)
+        pieces = 0
+        for a, b in _gaps(taken, total):
+            in_s = start + a / rules.fps
+            length = (b - a) / rules.fps
+            if end is not None:
+                length = min(length, end - in_s)
+            if length < sound.MIN_SECONDS:
+                continue
+            lane.append({"filename": asset["filename"], "at_s": round(a / rules.fps, 3),
+                         "in_s": round(in_s, 3), "out_s": round(in_s + length, 3)})
+            pieces += 1
+        if pieces:
+            laid += pieces
+            asset["takes"] = "copy"
+            song = (asset["filename"], start, end)
+            covered = total / rules.fps
+            stop = start + covered if end is None else min(end, start + covered)
+            notes.append(f"@{handle}: {start:.2f}-{stop:.2f} s of {asset['filename']} kept as "
+                         f"the piece's soundtrack, split over its {len(windows)} pass(es) "
+                         "on the piece's own clock")
+            if end is not None and end - start < covered:
+                notes.append(f"@{handle}: the song's trim is {end - start:.2f} s and the piece "
+                             f"{covered:.2f} s; the model writes the sound after it")
+        else:
+            notes.append(f"@{handle}: the piece's own shots already cover its sound; "
+                         "the song stays a reference")
+
+    if not laid:
+        return data, notes, None
     piece["sound"] = lane
     sound.parse(lane, rules, max(total, 1))  # refuse here, by name, rather than mid-render
-    return piece, notes
+    return piece, notes, song
+
+
+def _cut_song(compiler, piece, payloads, song):
+    """A cited song, as each pass's reference: that pass's own stretch of it,
+    on the same clock as the lane, rather than the song's opening seconds."""
+    filename, start, end = song
+    rules = compiler.rules_of(piece)
+    segments = compiler.timeline_segments(piece)
+    windows = compiler.timeline_windows(piece, segments, compiler.timeline_runs(piece, segments))
+    for payload, window in zip(payloads, windows):
+        assets = (payload.get("request") or {}).get("assets") or []
+        for asset in assets:
+            if asset.get("filename") != filename or not _wants_lock(asset):
+                continue
+            a = start + max(0, window.sampled_at) / rules.fps
+            b = start + (window.sampled_at + window.sampled) / rules.fps
+            if end is not None:
+                b = min(b, end)
+            if b - a >= sound_min(compiler):
+                asset["trim"] = {"start": round(a, 3), "end": round(b, 3)}
+                asset["takes"] = "copy"
+
+
+def sound_min(compiler):
+    sound = _module(_SOUND)
+    return getattr(sound, "MIN_SECONDS", 0.25)
 
 
 def _wrap(compiler, media, sound):
@@ -151,16 +243,22 @@ def _wrap(compiler, media, sound):
     @functools.wraps(current)
     def timeline_payloads(data, *args, **kwargs):
         try:
-            piece, notes = lock(compiler, media, sound, data)
+            piece, notes, song = lock(compiler, media, sound, data)
         except Exception as exc:  # noqa: BLE001 - never block a render on the helper
             log.warning("[MiniMax] audio lock skipped: %s", exc)
-            piece, notes = data, []
+            piece, notes, song = data, [], None
         for note in notes:
             log.info("[MiniMax] %s", note)
         if piece is not data:
             _state["locked"] += 1
             _state["last"] = "; ".join(notes)
-        return current(piece, *args, **kwargs)
+        payloads = current(piece, *args, **kwargs)
+        if song is not None:
+            try:
+                _cut_song(compiler, piece, payloads, song)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[MiniMax] the song's per-pass reference cut was skipped: %s", exc)
+        return payloads
 
     setattr(timeline_payloads, _MARK, True)
     compiler.timeline_payloads = timeline_payloads
