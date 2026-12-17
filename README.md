@@ -809,6 +809,7 @@ In cluster mode, [Continuity](https://github.com/roadmaus/ComfyUI-Continuity)'s 
   Seams run on the cluster, picture and sound alike. A sound seam travels as an audio keyframe in the shot's conditioning, which ComfyUI's own MiniMax H3 code lays out on every Spark. The log line `blended sound seams sample on the cluster` at startup confirms it.
 
   `comfyui_<PORT>.log` lists what ran where.
+- **Reference encodes** split across the Sparks from a render's first pass. Before a pass encodes its references, the cluster is attached and set up with the layout its sampler will use. The log line `cluster set up for … before the first encode` confirms it. If that setup fails, the encode runs on the driver Spark and the render goes on.
 - **Attention:** Continuity's `default`, `sage` and `kitchen` attention all sample on the cluster. `kitchen` runs the same Comfy Kitchen INT8 kernel on every Spark. If the cluster cannot run it, the render samples on the cluster with Sage attention instead, and the log says so. `sla` sparse attention samples on the driver Spark.
 - **Previews** work as on one GPU. For taeh3 previews, put [`taeh3.safetensors`](https://github.com/madebyollin/taehv/blob/main/safetensors/taeh3.safetensors) in `models/vae_approx`.
 - **First render:** the first render of a checkpoint and LoRA combination starts with dgx-monarch's identity gate, two short proof renders. Later renders skip it.

@@ -95,6 +95,30 @@ Worker body; the stock seams the replay depends on. dgx-monarch's own suite:
 Ulysses-any-world patch's intended changes) or comes from running a `docker cp`
 copy (git ownership, Studio file ownership).
 
+### The first pass
+
+The split needs the mesh attached **and** set up (its NCCL and xfuser groups,
+`handle.setup_key`). With the `auto` topology, dgx-monarch only sets the mesh
+up at the first sample, which comes after a pass's reference encodes. So the
+first pass after a restart encoded its reference video on the driver: 78.0 s
+for a 10 s clip at 768 x 1344, against ~25 s split on later passes. The log
+said `VAE encode not split … the mesh has not finished setup`.
+
+The overlay puts a gate node, `SparkMonarchMeshFirst`, on each cluster pass's VAE input:
+- **Order:** it takes the pass's `DGXMonarchInit` mesh as an input, so ComfyUI runs the attach before any encode that uses the VAE.
+- **Setup:** it sets the groups up with the topology the sampler will pick, through dgx-monarch's own calls: the checkpoint header sniff, `choose_auto_topology` at the render's size, and `mesh_setup.ensure_request_setup`. For H3 on 3 ranks that is uly3 at every size, from 0.46 to 2.32 MP.
+- **The sampler:** it finds the same setup key and reuses the setup.
+- **Failure:** a failed setup leaves the mesh as it was and the encode on the driver.
+
+Measured on the first render after a restart:
+
+| Step | Time |
+|---|---|
+| Setup | 10.4 s |
+| Reference video encode, split over 3 | 15.5 s (16.6 s with caching) |
+
+The VAE pass-through itself is unchanged.
+
 ## A note on standalone GPU scripts
 
 A standalone script that loaded the H3 video VAE in the driver container and
