@@ -4,7 +4,7 @@
 // spark-recipes/ (README.md, "Recipes"). One of yours with the same id as a
 // built-in one takes its place.
 
-export const BUILT_IN = ["lipsync.json", "swap.json"];
+export const BUILT_IN = ["lipsync.json", "swap.json", "videosync.json"];
 
 /** Where the user's recipes are kept, in ComfyUI's user data. */
 export const USER_DIR = "spark-recipes";

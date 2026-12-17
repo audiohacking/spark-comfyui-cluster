@@ -14,10 +14,15 @@
 
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { compile, problems } from "./recipes/engine.js";
+import { compile, needed, problems, setVideoRefSize } from "./recipes/engine.js";
 import { BUILT_IN, USER_DIR } from "./recipes/index.js";
 
 const TAG = "[spark] recipes:";
+
+api.fetchApi("/spark/continuity-monarch")
+  .then((r) => (r.ok ? r.json() : null))
+  .then((status) => setVideoRefSize(status?.video_ref_size))
+  .catch(() => {});
 const FIELDS = { MiniMaxH3Creator: "creator_data", MiniMaxH3Timeline: "timeline_data" };
 const CONT = "../ComfyUI-Continuity/creator/";
 
@@ -362,7 +367,7 @@ class RecipePanel {
   }
 
   row(field) {
-    const label = h("label", {}, [field.label, field.required ? h("i", { text: " *" }) : null]);
+    const label = h("label", {}, [field.label, needed(field, this.answers) ? h("i", { text: " *" }) : null]);
     let control;
     if (["image", "video", "audio"].includes(field.type)) control = this.fileControl(field);
     else if (field.type === "choice") control = this.choiceControl(field);
@@ -391,7 +396,7 @@ class RecipePanel {
     if (value?.path && field.trim) {
       wrap.append(h("button", { class: "mmc-organize", text: "Trim…", onclick: () => this.trimFile(field) }));
     }
-    if (value?.path && !field.required) {
+    if (value?.path && !needed(field, this.answers)) {
       wrap.append(h("button", { class: "mmc-organize", text: "Remove",
                                 onclick: () => { delete this.answers[field.key]; this.render(); } }));
     }
@@ -490,7 +495,7 @@ class RecipePanel {
     if (!node) { this.problem = "Select the Continuity node to build into, then open Recipes again."; this.refresh(); return; }
     for (const field of this.recipe.fields.filter((f) => this.visible(f))) {
       const value = this.answers[field.key];
-      if (field.required && (value === undefined || value === "" || (typeof value === "object" && !value?.path))) {
+      if (needed(field, this.answers) && (value === undefined || value === "" || (typeof value === "object" && !value?.path))) {
         this.problem = `${field.label} is needed.`;
         this.refresh();
         return;

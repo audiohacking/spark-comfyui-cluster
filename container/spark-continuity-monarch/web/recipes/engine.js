@@ -27,6 +27,22 @@ function resolve(value, answers) {
   return value;
 }
 
+/** The answers with every field its `show_if` hides left out, so a hidden
+ *  field feeds neither the prompt nor the references. */
+export function effective(spec, answers) {
+  const out = { ...answers };
+  for (const field of spec.fields) {
+    if (field.show_if && !filled(answers[field.show_if])) delete out[field.key];
+  }
+  return out;
+}
+
+/** Whether a field must be answered: `required`, or `required_with` a field
+ *  that is answered. */
+export function needed(field, answers) {
+  return Boolean(field.required || (field.required_with && filled(answers[field.required_with])));
+}
+
 /** The answers as the prompt reads them: text trimmed, an empty text field
  *  standing in for its `fallback`. */
 function words(spec, answers) {
@@ -99,21 +115,46 @@ function window(answer) {
   return Number.isFinite(end) && end > start ? { start, end } : null;
 }
 
-/** -> {durations, start, length, field} for the scenes block. */
+/** Where each scene starts, in seconds from the first one's start: a later
+ *  scene starts where the one in front ends, less the frames it re-renders. */
+export function sceneStarts(durations) {
+  const starts = [];
+  let at = 0;
+  durations.forEach((d, i) => {
+    if (i) at -= OVERLAP_S;
+    starts.push(at);
+    at += renderedSeconds(d);
+  });
+  return starts;
+}
+
+/** -> {durations, start, length, wanted, field, limit} for the scenes block.
+ *  `within` lists other trimmed fields the scenes must also fit in (a video
+ *  the song is matched to): the piece is as long as the shortest of them. */
 function plan(spec, answers) {
   const scenes = spec.scenes;
   const key = scenes.split ?? scenes.one;
   const field = spec.fields.find((f) => f.key === key);
   const span = window(answers[key]);
   if (!span) return null;
-  const length = span.end - span.start;
+  const wanted = span.end - span.start;
+  let length = wanted;
+  let limit = null;
+  for (const other of [].concat(scenes.within ?? [])) {
+    const room = window(answers[other]);
+    if (room && room.end - room.start < length) {
+      length = room.end - room.start;
+      limit = spec.fields.find((f) => f.key === other);
+    }
+  }
   if (scenes.split) {
     const scene = Number(resolve(scenes.length, answers)) || 10;
-    return { durations: planScenes(length, scene), start: span.start, length, field };
+    return { durations: planScenes(length, scene), start: span.start, length, wanted, field, limit };
   }
   const min = Number(scenes.min ?? 2);
   const max = Number(scenes.max ?? 10);
-  return { durations: [Math.max(min, Math.min(max, Math.floor(length)))], start: span.start, length, field };
+  return { durations: [Math.max(min, Math.min(max, Math.floor(length)))], start: span.start, length, wanted,
+           field, limit };
 }
 
 // ---- the piece ---------------------------------------------------------------
@@ -121,8 +162,14 @@ function plan(spec, answers) {
 const round3 = (value) => Math.round(value * 1000) / 1000;
 const lower = (field) => String(field?.label ?? field?.key ?? "").replace(/\s*\(.*\)$/, "").toLowerCase();
 
+// The size a video reference starts at when its recipe names none: the
+// cluster's default, as a clip attached in the editor gets (web/ref_size.js).
+let videoRefSize = "match";
+export function setVideoRefSize(size) { if (size === "match" || size === "max") videoRefSize = size; }
+
 function asset(ref, field, answer, answers) {
   const out = { handle: ref.handle, kind: ref.kind ?? field.type, role: "reference", filename: answer.path };
+  if (out.kind === "video") out.ref_size = videoRefSize;
   for (const [key, value] of Object.entries(ref)) {
     if (["handle", "field", "on", "kind"].includes(key)) continue;
     const resolved = resolve(value, answers);
@@ -135,9 +182,10 @@ function asset(ref, field, answer, answers) {
   return out;
 }
 
-function build(spec, answers, base, S) {
+function build(spec, given, base, S) {
+  const answers = effective(spec, given);
   for (const field of spec.fields) {
-    if (field.required && !filled(answers[field.key]) && field.type !== "toggle") {
+    if (needed(field, answers) && !filled(answers[field.key]) && field.type !== "toggle") {
       throw new Error(`${field.label} is needed.`);
     }
   }
@@ -161,18 +209,31 @@ function build(spec, answers, base, S) {
 
   const pool = [];
   const shot = [];
+  const cut = [];
   for (const ref of spec.references ?? []) {
     const field = spec.fields.find((f) => f.key === ref.field);
     const answer = answers[ref.field];
     if (!field || !answer?.path) continue;
-    (ref.on === "piece" ? pool : shot).push(asset(ref, field, answer, answers));
+    if (ref.cut === "scenes") cut.push(asset(ref, field, answer, answers));
+    else (ref.on === "piece" ? pool : shot).push(asset(ref, field, answer, answers));
   }
   piece.assets = pool;
+  // A reference cut per scene: every scene gets the stretch of it that plays
+  // under that scene, the frames it re-renders of the one in front included.
+  const starts = sceneStarts(shape.durations);
+  const cutFor = (index) => cut.map((ref) => {
+    const out = structuredClone(ref);
+    const from = Number(ref.trim?.start ?? 0);
+    const until = Number(ref.trim?.end ?? Infinity);
+    const start = from + starts[index];
+    out.trim = { start: round3(start), end: round3(Math.min(until, start + renderedSeconds(shape.durations[index]))) };
+    return out;
+  });
 
   const prompt = fill([].concat(spec.prompt ?? "").join("\n"), words(spec, answers));
   const scenes = spec.scenes;
   piece.segments = shape.durations.map((duration, index) => {
-    const segment = { prompt, assets: index === 0 || scenes.split ? structuredClone(shot) : [], loras: [],
+    const segment = { prompt, assets: [...structuredClone(shot), ...cutFor(index)], loras: [],
                       duration_s: duration };
     if (scenes.checkpoint) segment.checkpoint = scenes.checkpoint;
     if (index) {
@@ -191,7 +252,8 @@ function build(spec, answers, base, S) {
   return piece;
 }
 
-function summary(spec, answers) {
+function summary(spec, given) {
+  const answers = effective(spec, given);
   const files = spec.fields.filter((f) => isFile(f) && f.required);
   const missing = files.filter((f) => !answers[f.key]?.path);
   if (missing.length) return `Choose the ${files.map(lower).join(" and ")}.`;
@@ -203,6 +265,10 @@ function summary(spec, answers) {
     const covered = Math.min(plannedSeconds(shape.durations), shape.length);
     parts.push(`${n} scene${n > 1 ? "s" : ""} (${shape.durations.join(" + ")} s)`,
                `${secs(covered)} of the ${lower(shape.field)}, from ${secs(shape.start)}`);
+    const left = shape.wanted - plannedSeconds(shape.durations);
+    if (shape.limit && left > 0.05) {
+      parts.push(`the ${lower(shape.limit)} is ${secs(shape.length)}, so the last ${secs(left)} of the ${lower(shape.field)} is left out`);
+    }
   } else {
     parts.push(`1 scene of ${shape.durations[0]} s, from ${secs(shape.start)} of the ${lower(shape.field)}`);
   }
@@ -245,6 +311,11 @@ export function problems(spec) {
   if (!target || !["video", "audio"].includes(target.type)) {
     out.push('"scenes" must name a video or audio field: {"split": key} or {"one": key}.');
   }
+  for (const other of [].concat(scenes?.within ?? [])) {
+    if (!["video", "audio"].includes(fields.find((f) => f.key === other)?.type)) {
+      out.push(`"scenes.within": "${other}" must name a video or audio field.`);
+    }
+  }
   const handles = new Set();
   for (const ref of spec.references ?? []) {
     if (!/^[A-Za-z]+-\d+$/.test(ref?.handle ?? "")) out.push(`reference "${ref?.handle}": a handle is letters, a dash and a number, like ref-1.`);
@@ -252,6 +323,9 @@ export function problems(spec) {
     handles.add(ref?.handle);
     const field = fields.find((f) => f.key === ref?.field);
     if (!isFile(field)) out.push(`reference "${ref?.handle}": "field" must name a picture, video or audio field.`);
+    if (ref?.cut === "scenes" && !(scenes?.split && field?.trim)) {
+      out.push(`reference "${ref?.handle}": "cut": "scenes" needs split scenes and a field with "trim".`);
+    }
   }
   if (!spec.prompt) out.push('"prompt" is missing.');
   return out;

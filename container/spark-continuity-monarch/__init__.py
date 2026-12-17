@@ -36,9 +36,11 @@ output_formats.install()  # Continuity's saved files show up in the queue and as
 
 # Built only inside Continuity's expanded graph (continuity_monarch.py).
 NODE_CLASS_MAPPINGS = {monarch_preview.NODE_ID: monarch_preview.SparkMonarchPreview,
-                       face_route.NODE_ID: face_route.SparkMonarchFaceRoute}
+                       face_route.NODE_ID: face_route.SparkMonarchFaceRoute,
+                       continuity_monarch.MESH_FIRST_NODE: continuity_monarch.SparkMonarchMeshFirst}
 NODE_DISPLAY_NAME_MAPPINGS = {monarch_preview.NODE_ID: "Cluster preview (spark)",
-                              face_route.NODE_ID: "Cluster face pass route (spark)"}
+                              face_route.NODE_ID: "Cluster face pass route (spark)",
+                              continuity_monarch.MESH_FIRST_NODE: "Cluster first (spark)"}
 # New references start at the default size in the editor (web/ref_size.js);
 # the X2 decode row in the resolution popup (web/x2_decode.js).
 WEB_DIRECTORY = "./web"

@@ -67,6 +67,82 @@ UNET_NODE = "DGXMonarchUNETLoader"
 LORA_NODE = "DGXMonarchLoraLoader"
 KSAMPLER_NODE = "DGXMonarchKSampler"
 REQUIRED_NODES = (INIT_NODE, UNET_NODE, KSAMPLER_NODE)
+MESH_FIRST_NODE = "SparkMonarchMeshFirst"
+
+
+def MESH_FIRST_OFF():
+    """SPARK_MESH_FIRST=0 lets a pass's encodes run before the mesh attaches."""
+    return os.environ.get("SPARK_MESH_FIRST", "1").strip().lower() in ("0", "false", "no", "off")
+
+
+class SparkMonarchMeshFirst:
+    """A VAE, passed on once the cluster is ready to share its work
+    (Models.after_mesh). The VAE goes through untouched.
+
+    Attached is not enough: dgx-monarch splits a VAE encode only over a mesh
+    whose parallel groups are set up, and with the 'auto' topology that setup
+    waits for the first sample, after the pass's encodes. So this sets the mesh
+    up now, with the topology the sampler will pick: dgx-monarch's own header
+    sniff and table (nodes/common.resolve_topology) at the render's size, and
+    its own setup call (render_submit). The sampler then finds it done. Any
+    failure leaves the mesh as it was and the encodes local, as before."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"vae": ("VAE",), "mesh": ("DGXM_MESH",)},
+                "optional": {"unet_name": ("STRING", {"default": ""}),
+                             "width": ("INT", {"default": 0, "min": 0, "max": 65536}),
+                             "height": ("INT", {"default": 0, "min": 0, "max": 65536}),
+                             "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 100.0}),
+                             "weight_dtype": ("STRING", {"default": "default"})}}
+
+    RETURN_TYPES = ("VAE",)
+    FUNCTION = "run"
+    CATEGORY = "spark"
+
+    def run(self, vae, mesh, unet_name="", width=0, height=0, cfg=1.0, weight_dtype="default"):
+        try:
+            set_up_early(mesh, unet_name, width, height, cfg, weight_dtype)
+        except Exception as exc:  # noqa: BLE001 - never block a render on this
+            log.warning("Continuity: the cluster was not set up before the first encode, "
+                        "so it encodes on this Spark (%s: %s)", type(exc).__name__, exc)
+        return (vae,)
+
+
+def set_up_early(spec, unet_name, width, height, cfg, weight_dtype="default"):
+    """The mesh's parallel groups, as the render's sampler will ask for them."""
+    import time
+
+    import folder_paths
+    from dgx_monarch import family_select, mesh_setup
+    from dgx_monarch.adapters.detect import sniff_checkpoint_for_topology
+    from dgx_monarch.topology import choose_auto_topology, topology_from_preset
+    from dgx_monarch.topology_cfg_evidence import sniffed_checkpoint_variant
+
+    handle = getattr(spec, "handle", None)
+    if handle is None or getattr(handle, "setup_key", None) is not None:
+        return  # no mesh here, or already set up by an earlier render
+    world = int(spec.world)
+    if spec.topology_preset != "auto":
+        topology = topology_from_preset(spec.topology_preset, world)
+    else:
+        path = folder_paths.get_full_path("diffusion_models", unet_name) if unet_name else None
+        if path is None or not (width > 0 and height > 0):
+            raise RuntimeError("the render's checkpoint or size is unknown")
+        sniffed, quant = sniff_checkpoint_for_topology(path)
+        family = family_select.effective_family(sniffed, None)
+        if quant in {"bf16", "fp16", "fp32"} and str(weight_dtype).startswith("fp8"):
+            quant = "fp8"
+        decision = choose_auto_topology(
+            family, quant, width * height / 1e6, world, cfg_value=cfg, batch_size=1,
+            **({"variant": v} if (v := sniffed_checkpoint_variant(path, family)) else {}))
+        topology = decision.topology
+    started = time.monotonic()
+    mesh_setup.ensure_request_setup(handle, topology, spec.attention, spec.sync_ulysses,
+                                    spec.worker_args)
+    log.info("Continuity: cluster set up for %s in %.1f s, before the first encode, "
+             "so the references encode across the Sparks", topology.describe(),
+             time.monotonic() - started)
 
 # Continuity's own modules, as ComfyUI registers them: under the pack's path.
 _RAYLIGHT = ".creator.raylight"
@@ -246,6 +322,8 @@ class Models:
         self._weights = weights
         self._link = None
         self._key = None
+        self._mesh = None
+        self._gated = {}
 
     @staticmethod
     def key(checkpoint, loras):
@@ -271,7 +349,37 @@ class Models:
             self._link = self._build(checkpoint, loras, acceleration)
         return self._link
 
-    def _build(self, checkpoint, loras, acceleration):
+    def after_mesh(self, vae, acceleration, size=None):
+        """`vae`, handed on only once the cluster is attached (MeshFirst).
+
+        dgx-monarch splits a VAE encode or decode over the Sparks only once its
+        Init node has attached the mesh and armed the split, and nothing in
+        Continuity's graph makes a pass's encodes wait for that: the first
+        pass's references were encoded on this Spark alone while the cluster
+        sat idle. A cluster pass's segment node takes its VAE through this, so
+        ComfyUI runs the Init node first. One gate per VAE link per render."""
+        if vae is None or MESH_FIRST_OFF():
+            return vae
+        key = repr(vae)
+        if key not in self._gated:
+            extra = {}
+            if size:
+                checkpoint, width, height, cfg = size
+                extra = {"unet_name": self._weights.get(checkpoint) or "",
+                         "width": int(width or 0), "height": int(height or 0),
+                         "cfg": float(cfg if cfg is not None else 1.0),
+                         "weight_dtype": str(getattr(self._weights, "dtype", None) or "default")}
+            self._gated[key] = self._graph.node(MESH_FIRST_NODE, vae=vae,
+                                                mesh=self.mesh(acceleration), **extra).out(0)
+        return self._gated[key]
+
+    def mesh(self, acceleration):
+        """The render's one Init node, made on first ask."""
+        if self._mesh is None:
+            self._mesh = self._make_mesh(acceleration)
+        return self._mesh
+
+    def _make_mesh(self, acceleration):
         for node_id in REQUIRED_NODES:
             _require(node_id)
         init = {"topology": "auto", "mode": "auto"}
@@ -285,7 +393,10 @@ class Models:
         chosen = attention_option(getattr(acceleration, "attention", "default"))
         if chosen is not None:
             init["attention"] = chosen
-        mesh = self._graph.node(INIT_NODE, **init).out(0)
+        return self._graph.node(INIT_NODE, **init).out(0)
+
+    def _build(self, checkpoint, loras, acceleration):
+        mesh = self.mesh(acceleration)
         filename = self._weights.get(checkpoint)
         dtype = getattr(self._weights, "dtype", None) or "default"
         model = self._graph.node(UNET_NODE, mesh=mesh, unet_name=filename,
@@ -397,8 +508,21 @@ def _wrap(cls, mods):
         # value it knows for "the transformer is elsewhere".
         remote = copy.copy(weights)
         remote.backend = rl.RAYLIGHT
-        return orig["emit_segment"](self, graph, links, payload, compiled,
-                                    remote, sampling, seams, run)
+        # Its encodes wait for the mesh, so they split over the cluster.
+        slots = getattr(links, "_slots", None)
+        if not isinstance(slots, dict) or slots.get("vae") is None:
+            return orig["emit_segment"](self, graph, links, payload, compiled,
+                                        remote, sampling, seams, run)
+        vae = slots["vae"]
+        slots["vae"] = links.monarch.after_mesh(
+            vae, getattr(weights, "_spark_accel", None),
+            (compiled.checkpoint, getattr(compiled, "width", 0), getattr(compiled, "height", 0),
+             getattr(sampling, "cfg", 1.0)))
+        try:
+            return orig["emit_segment"](self, graph, links, payload, compiled,
+                                        remote, sampling, seams, run)
+        finally:
+            slots["vae"] = vae
 
     def _segment_inputs(self, links, payload, compiled, weights, seams, splits, run):
         # Every caller hands the weights its pass runs on (see emit_segment);

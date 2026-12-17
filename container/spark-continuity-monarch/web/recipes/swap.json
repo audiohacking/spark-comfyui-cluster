@@ -37,7 +37,7 @@
   "references": [
     { "handle": "img-1", "field": "character", "ref_size": "max" },
     { "handle": "img-2", "field": "detail", "ref_size": "max" },
-    { "handle": "vid-1", "field": "video", "ref_size": "max",
+    { "handle": "vid-1", "field": "video",
       "track": { "if": "sound", "then": "picture+sound", "else": "picture" } }
   ],
   "scenes": { "one": "video", "min": 2, "max": 10 },
